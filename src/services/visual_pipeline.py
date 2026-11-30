@@ -323,6 +323,29 @@ def _response_body_hint(raw_bytes: bytes, max_len: int = 120) -> str:
     return text or f"bytes={len(raw_bytes)}"
 
 
+@dataclass
+class _PollinationsBuildCircuit:
+    """Stop provider calls for this cover only after a confirmed balance error."""
+
+    terminal_error: PollinationsImageError | None = None
+
+    def download(self, *, prompt: str, token: str) -> Tuple[BytesIO, Dict[str, str]]:
+        if self.terminal_error is not None:
+            raise self.terminal_error
+        try:
+            return download_pollinations_image_with_meta(prompt=prompt, token=token)
+        except PollinationsImageError as exc:
+            body = (exc.body_hint or "").lower()
+            if (
+                exc.status_code == 402
+                and not exc.retryable
+                and re.search(r"\binsufficient balance\b", body)
+                and "queue full" not in body
+            ):
+                self.terminal_error = exc
+            raise
+
+
 def _is_retryable_status(status_code: int, body_hint: str = "") -> bool:
     body_lower = (body_hint or "").lower()
     if status_code == 402 and "queue full" in body_lower:
@@ -2759,12 +2782,16 @@ def _build_object_visual_fallback(
     first_qa: Dict[str, object] | None = None,
     retry_qa: Dict[str, object] | None = None,
     _build_circuit: "_VisualQABuildCircuit | None" = None,
+    _provider_circuit: _PollinationsBuildCircuit | None = None,
 ) -> Tuple[BytesIO, Dict[str, str]]:
+    provider_circuit = _provider_circuit or _PollinationsBuildCircuit()
     rubric = (rubric_id or "").strip().lower()
     retry_exhausted = retry_qa is not None or str(trigger or "").startswith("visual_retry_failed:")
     singing_requires_text = _human_singing_action_requires_text_cover(rubric, context_hint)
     sound_category, sound_requires_text = _question_week_sound_object_scene(title, rubric, context_hint)
-    if (rubric == "method_piggybank" and retry_exhausted) or singing_requires_text or sound_requires_text:
+    if provider_circuit.terminal_error is None and (
+        (rubric == "method_piggybank" and retry_exhausted) or singing_requires_text or sound_requires_text
+    ):
         qa_result = retry_qa or first_qa or {}
         policy_reason = (
             "human_singing_action_requires_text_cover" if singing_requires_text
@@ -2836,9 +2863,11 @@ def _build_object_visual_fallback(
     last_exception_type = ""
     last_variation_id = ""
     generation_attempts = 0
+    object_qa_attempts = 0
     last_attempt_category = category
 
-    for object_attempt in range(1, 3):
+    object_attempts = range(1, 3) if provider_circuit.terminal_error is None else ()
+    for object_attempt in object_attempts:
         generation_attempts = object_attempt
         attempt_category = category
         if object_attempt > 1:
@@ -2867,7 +2896,7 @@ def _build_object_visual_fallback(
             flush=True,
         )
         try:
-            buffer, object_meta = download_pollinations_image_with_meta(
+            buffer, object_meta = provider_circuit.download(
                 prompt=object_prompt,
                 token=pollinations_token,
             )
@@ -2885,8 +2914,11 @@ def _build_object_visual_fallback(
                 f"reason={_short_log_message(last_reason)}",
                 flush=True,
             )
+            if provider_circuit.terminal_error is not None:
+                break
             continue
 
+        object_qa_attempts += 1
         object_qa = _safe_object_visual_qa(
             qa_fn,
             buffer,
@@ -2957,8 +2989,14 @@ def _build_object_visual_fallback(
                 "human_qa_key_fallback_trigger": str(key_result.get("human_qa_key_fallback_trigger", "")),
             }
 
+    terminal_error = provider_circuit.terminal_error
+    text_trigger = "object_qa_exhausted"
+    if terminal_error is not None:
+        last_reason = _short_log_message(terminal_error.reason, max_len=220)
+        last_exception_type = terminal_error.exception_type
+        text_trigger = "pollinations_insufficient_balance"
     print(
-        f"[VISUAL][TEXT_FALLBACK] trigger=object_qa_exhausted category={last_attempt_category} "
+        f"[VISUAL][TEXT_FALLBACK] trigger={text_trigger} category={last_attempt_category if generation_attempts else ''} "
         f"last_reason={_short_log_message(last_reason)}",
         flush=True,
     )
@@ -2971,14 +3009,18 @@ def _build_object_visual_fallback(
         "fallback_stage": "text",
         "fallback_trigger": trigger,
         "reason": _short_log_message(last_reason, max_len=220) or trigger,
-        "final_reason": "object_fallback_rejected",
+        "final_reason": "pollinations_insufficient_balance" if terminal_error else "object_fallback_rejected",
+        **({"pollinations_status": "402", "retryable_error": "False"} if terminal_error else {}),
         "fallback_reason": trigger,
-        "object_prompt_used": "True",
-        "object_scene_category": last_attempt_category,
-        "object_generation_status": "rejected" if last_object_qa else "failed",
+        "object_prompt_used": str(bool(generation_attempts)),
+        "object_scene_category": last_attempt_category if generation_attempts else "",
+        "object_generation_status": (
+            "not_run" if not generation_attempts else
+            "failed" if terminal_error or not last_object_qa else "rejected"
+        ),
         "object_generation_attempts": str(generation_attempts),
         "object_visual_variation": last_variation_id,
-        "object_qa_attempts": str(generation_attempts if last_object_qa else 0),
+        "object_qa_attempts": str(object_qa_attempts if terminal_error else generation_attempts if last_object_qa else 0),
         "object_qa_status": str(last_object_qa.get("status", "not_run")),
         "object_qa_reason": str(last_object_qa.get("reason", last_reason)),
         "object_qa_people_count": str(last_object_qa.get("people_count", "unknown")),
@@ -2995,7 +3037,7 @@ def _build_object_visual_fallback(
         "visual_qa_child_count": str(last_object_qa.get("child_count", "unknown")),
         "visual_qa_ppe_detected": str(last_object_qa.get("ppe_detected", "unknown")),
         "visual_qa_text_detected": str(last_object_qa.get("text_detected", "unknown")),
-        "visual_qa_attempts": str(generation_attempts if last_object_qa else 0),
+        "visual_qa_attempts": str(object_qa_attempts if terminal_error else generation_attempts if last_object_qa else 0),
         "exception_type": last_exception_type,
         "human_qa_first_status": str((first_qa or {}).get("status", "not_run")),
         "human_qa_first_reason": str((first_qa or {}).get("reason", "")),
@@ -3025,6 +3067,7 @@ def _fallback_for_required_visual_qa(
     visual_qa_api_key: str = "",
     first_qa: Dict[str, object] | None = None,
     _build_circuit: "_VisualQABuildCircuit | None" = None,
+    _provider_circuit: _PollinationsBuildCircuit | None = None,
 ) -> Tuple[BytesIO, Dict[str, str]]:
     qa_reason = _short_log_message(qa_result.get("reason"), max_len=220)
     print(
@@ -3053,6 +3096,7 @@ def _fallback_for_required_visual_qa(
         first_qa=first_qa or qa_result,
         retry_qa=retry_qa,
         _build_circuit=_build_circuit,
+        _provider_circuit=_provider_circuit,
     )
 
 
@@ -3073,6 +3117,7 @@ def build_post_visual(
     # Transient, build-local. Dies when this call returns, so the next build
     # tries the primary visual QA model again.
     build_circuit = _VisualQABuildCircuit()
+    provider_circuit = _PollinationsBuildCircuit()
     prompt = ""
     visual_brief: VisualBrief | None = None
     if original_prompt:
@@ -3183,7 +3228,7 @@ def build_post_visual(
             flush=True,
         )
         try:
-            buffer, download_meta = download_pollinations_image_with_meta(
+            buffer, download_meta = provider_circuit.download(
                 prompt=prompt,
                 token=pollinations_token,
             )
@@ -3261,6 +3306,7 @@ def build_post_visual(
                     visual_qa_fn=qa_fn,
                     visual_qa_api_key=visual_qa_api_key,
                     _build_circuit=build_circuit,
+                    _provider_circuit=provider_circuit,
                 )
             if _visual_qa_passed(first_qa):
                 return buffer, first_meta
@@ -3283,7 +3329,7 @@ def build_post_visual(
             )
             print(f"[VISUAL][HUMAN_RETRY] trigger={_short_log_message(retry_reason)}", flush=True)
             try:
-                retry_buffer, retry_download_meta = download_pollinations_image_with_meta(
+                retry_buffer, retry_download_meta = provider_circuit.download(
                     prompt=retry_prompt,
                     token=pollinations_token,
                 )
@@ -3369,6 +3415,7 @@ def build_post_visual(
                         visual_qa_api_key=visual_qa_api_key,
                         first_qa=first_qa_result,
                         _build_circuit=build_circuit,
+                        _provider_circuit=provider_circuit,
                     )
                 if _visual_qa_passed(retry_qa):
                     return retry_buffer, retry_meta
@@ -3403,6 +3450,7 @@ def build_post_visual(
                 first_qa=first_qa_result,
                 retry_qa=locals().get("retry_qa"),
                 _build_circuit=build_circuit,
+                _provider_circuit=provider_circuit,
             )
         except Exception as e:
             exception_type = e.__class__.__name__
@@ -3432,6 +3480,7 @@ def build_post_visual(
                 visual_qa_api_key=visual_qa_api_key,
                 context_hint=prompt,
                 _build_circuit=build_circuit,
+                _provider_circuit=provider_circuit,
             )
 
     return _build_object_visual_fallback(
@@ -3448,4 +3497,5 @@ def build_post_visual(
         visual_qa_api_key=visual_qa_api_key,
         context_hint=original_prompt,
         _build_circuit=build_circuit,
+        _provider_circuit=provider_circuit,
     )

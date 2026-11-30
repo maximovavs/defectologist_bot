@@ -3774,5 +3774,196 @@ class GamesEverydayTextSafeRetryTest(unittest.TestCase):
 
 
 
+class PollinationsTerminalBalanceTest(unittest.TestCase):
+    """Exercise the real HTTP retry and visual ladder with mocked responses."""
+
+    @staticmethod
+    def _error(status, message):
+        return Mock(
+            status_code=status,
+            headers={"Content-Type": "application/json"},
+            content=('{"success":false,"error":{"message":"' + message + '"}}').encode(),
+        )
+
+    @classmethod
+    def _balance(cls):
+        return cls._error(402, "Insufficient balance. This request costs about $0.0020")
+
+    @staticmethod
+    def _image():
+        buf = BytesIO()
+        Image.new("RGB", (1280, 720), "steelblue").save(buf, format="PNG")
+        return Mock(status_code=200, headers={"Content-Type": "image/png"}, content=buf.getvalue())
+
+    @staticmethod
+    def _human_reject():
+        return {
+            "status": "fail", "pass": False, "reason": "photorealistic_imagery",
+            "people_count": 2, "adult_count": 1, "child_count": 1, "ppe_detected": False,
+        }
+
+    @staticmethod
+    def _object_reject():
+        return {**_object_pass(), "status": "fail", "pass": False,
+                "reason": "object_style_mismatch", "illustration_style_match": False}
+
+    def _build(self, qa, prompt="an adult and child looking at a picture book together"):
+        return build_post_visual(
+            title="Книги и новые слова", day_key="2026-11-26",
+            image_prompt=prompt, rubric_id="tip_of_day", visual_qa_fn=qa,
+        )
+
+    def _assert_terminal(self, result, attempts, qa_attempts=0):
+        buffer, meta = result
+        with Image.open(buffer) as image:
+            image.verify()
+        self.assertEqual(meta["mode"], "text_fallback")
+        self.assertEqual(meta["visual_source"], "text_card")
+        self.assertEqual(meta["fallback_stage"], "text")
+        self.assertEqual(meta["final_reason"], "pollinations_insufficient_balance")
+        self.assertEqual(meta["pollinations_status"], "402")
+        self.assertEqual(meta["retryable_error"], "False")
+        self.assertIn("Insufficient balance", meta["reason"])
+        self.assertEqual(meta["object_generation_attempts"], str(attempts))
+        self.assertEqual(meta["object_qa_attempts"], str(qa_attempts))
+        self.assertEqual(meta["object_prompt_used"], str(bool(attempts)))
+        self.assertEqual(meta["object_generation_status"], "failed" if attempts else "not_run")
+
+    def test_initial_human_balance_stops_before_object(self):
+        qa = Mock()
+        with patch.object(visual_pipeline.requests, "get", return_value=self._balance()) as get:
+            result = self._build(qa)
+        self.assertEqual(get.call_count, 1)
+        qa.assert_not_called()
+        self._assert_terminal(result, 0)
+
+    def test_human_retry_balance_stops_before_object(self):
+        qa = Mock(return_value=self._human_reject())
+        with patch.object(visual_pipeline.requests, "get", side_effect=[self._image(), *[self._balance()] * 3]) as get:
+            result = self._build(qa)
+        self.assertEqual(get.call_count, 2)
+        qa.assert_called_once()
+        self._assert_terminal(result, 0)
+        self.assertEqual(result[1]["human_qa_first_status"], "fail")
+
+    def test_first_object_balance_stops_second_object(self):
+        qa = Mock()
+        with patch.object(visual_pipeline.requests, "get", return_value=self._balance()) as get:
+            result = self._build(qa, prompt="")
+        self.assertEqual(get.call_count, 1)
+        qa.assert_not_called()
+        self._assert_terminal(result, 1)
+
+    def test_balance_in_object_fallback_after_other_human_error(self):
+        qa = Mock()
+        with patch.object(visual_pipeline.requests, "get", side_effect=[self._error(400, "Bad request"), *[self._balance()] * 2]) as get:
+            result = self._build(qa)
+        self.assertEqual(get.call_count, 2)
+        qa.assert_not_called()
+        self._assert_terminal(result, 1)
+
+    def test_second_object_balance_preserves_actual_qa_count(self):
+        qa = Mock(return_value=self._object_reject())
+        with patch.object(visual_pipeline.requests, "get", side_effect=[self._image(), self._balance()]) as get:
+            result = self._build(qa, prompt="")
+        self.assertEqual(get.call_count, 2)
+        qa.assert_called_once()
+        self._assert_terminal(result, 2, qa_attempts=1)
+
+    def test_balance_after_transient_retry_stops_ladder(self):
+        qa = Mock()
+        with patch.object(visual_pipeline, "POLLINATIONS_MAX_RETRIES", 3), \
+                patch.object(visual_pipeline.time, "sleep") as sleep, \
+                patch.object(visual_pipeline.requests, "get", side_effect=[self._error(402, "Queue full"), *[self._balance()] * 3]) as get:
+            result = self._build(qa)
+        self.assertEqual(get.call_count, 2)
+        sleep.assert_called_once()
+        qa.assert_not_called()
+        self._assert_terminal(result, 0)
+
+    def test_nonterminal_responses_still_recover(self):
+        for first, should_sleep in (
+            (self._error(402, "Queue full"), True),
+            (self._error(402, "Queue full; Insufficient balance"), True),
+            (self._error(429, "Insufficient balance"), True),
+            (self._error(503, "Service unavailable"), True),
+            (requests.Timeout("timed out"), True),
+            (self._error(402, "Other payment error"), False),
+            (self._error(403, "Insufficient balance"), False),
+        ):
+            with self.subTest(first=first, should_sleep=should_sleep):
+                qa = Mock(return_value=_object_pass())
+                with patch.object(visual_pipeline, "POLLINATIONS_MAX_RETRIES", 3), \
+                        patch.object(visual_pipeline.time, "sleep") as sleep, \
+                        patch.object(visual_pipeline.requests, "get", side_effect=[first, self._image()]) as get:
+                    _, meta = self._build(qa, prompt="")
+                self.assertEqual(get.call_count, 2)
+                self.assertEqual(sleep.call_count, int(should_sleep))
+                qa.assert_called_once()
+                self.assertEqual(meta["mode"], "ai_object_fallback")
+                self.assertEqual(meta["object_generation_attempts"], "1" if should_sleep else "2")
+
+    def test_next_build_is_not_blocked(self):
+        qa = Mock(return_value=_object_pass())
+        with patch.object(visual_pipeline.requests, "get", side_effect=[self._balance(), self._image()]) as get:
+            first = self._build(qa, prompt="")
+            self.assertEqual(get.call_count, 1)
+            _, second_meta = self._build(qa, prompt="")
+        self._assert_terminal(first, 1)
+        self.assertEqual(get.call_count, 2)
+        self.assertEqual(second_meta["mode"], "ai_object_fallback")
+        qa.assert_called_once()
+
+    def test_qa_rejection_keeps_existing_bounded_ladder(self):
+        for last_qa, expected_mode in (
+            (_object_pass(), "ai_object_fallback"),
+            (self._object_reject(), "text_fallback"),
+        ):
+            with self.subTest(expected_mode=expected_mode):
+                qa = Mock(side_effect=[self._human_reject(), self._human_reject(),
+                                       self._object_reject(), last_qa])
+                with patch.object(visual_pipeline.requests, "get", return_value=self._image()) as get:
+                    _, meta = self._build(qa)
+                self.assertEqual(get.call_count, 4)
+                self.assertEqual(qa.call_count, 4)
+                self.assertEqual(meta["mode"], expected_mode)
+                self.assertEqual(meta["object_generation_attempts"], "2")
+                self.assertEqual(meta["object_qa_attempts"], "2")
+
+    def test_required_qa_fallback_stops_after_balance(self):
+        qa = Mock(return_value={"status": "skipped", "pass": True, "reason": "qa_unavailable"})
+        with patch.object(visual_pipeline.requests, "get", side_effect=[self._image(), *[self._balance()] * 2]) as get:
+            result = self._build(qa)
+        self.assertEqual(get.call_count, 2)
+        qa.assert_called_once()
+        self._assert_terminal(result, 1)
+
+    def test_render_failure_does_not_reopen_provider_circuit(self):
+        qa = Mock(return_value={"status": "skipped", "pass": True, "reason": "qa_unavailable"})
+        render = visual_pipeline.build_fallback_cover_buffer
+        with patch.object(visual_pipeline.requests, "get", side_effect=[self._image(), *[self._balance()] * 4]) as get, \
+                patch.object(visual_pipeline, "build_fallback_cover_buffer", side_effect=[RuntimeError("render failed"), render(title="Книги", day_key="2026-11-26")]) as fallback:
+            result = self._build(qa)
+        self.assertEqual(get.call_count, 2)
+        self.assertEqual(fallback.call_count, 2)
+        qa.assert_called_once()
+        self.assertEqual(result[1]["mode"], "text_fallback")
+        self.assertEqual(result[1]["final_reason"], "pollinations_insufficient_balance")
+
+    def test_successful_human_generation_is_unchanged(self):
+        qa = Mock(return_value={
+            "status": "pass", "pass": True, "reason": "ok",
+            "people_count": 2, "adult_count": 1, "child_count": 1,
+            "ppe_detected": False, "text_detected": False,
+            "illustration_style_match": True, "character_roles_match": True, "action_match": True,
+        })
+        with patch.object(visual_pipeline.requests, "get", return_value=self._image()) as get:
+            _, meta = self._build(qa)
+        self.assertEqual(get.call_count, 1)
+        qa.assert_called_once()
+        self.assertEqual(meta["mode"], "ai_human")
+        self.assertEqual(meta["object_generation_attempts"], "0")
+
+
 if __name__ == "__main__":
     unittest.main()

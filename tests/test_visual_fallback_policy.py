@@ -3813,7 +3813,7 @@ class PollinationsTerminalBalanceTest(unittest.TestCase):
             image_prompt=prompt, rubric_id="tip_of_day", visual_qa_fn=qa,
         )
 
-    def _assert_terminal(self, result, attempts, qa_attempts=0):
+    def _assert_terminal(self, result, attempts, qa_attempts=0, reason_fragment="Insufficient balance"):
         buffer, meta = result
         with Image.open(buffer) as image:
             image.verify()
@@ -3823,7 +3823,7 @@ class PollinationsTerminalBalanceTest(unittest.TestCase):
         self.assertEqual(meta["final_reason"], "pollinations_insufficient_balance")
         self.assertEqual(meta["pollinations_status"], "402")
         self.assertEqual(meta["retryable_error"], "False")
-        self.assertIn("Insufficient balance", meta["reason"])
+        self.assertIn(reason_fragment, meta["reason"])
         self.assertEqual(meta["object_generation_attempts"], str(attempts))
         self.assertEqual(meta["object_qa_attempts"], str(qa_attempts))
         self.assertEqual(meta["object_prompt_used"], str(bool(attempts)))
@@ -3902,6 +3902,63 @@ class PollinationsTerminalBalanceTest(unittest.TestCase):
                 qa.assert_called_once()
                 self.assertEqual(meta["mode"], "ai_object_fallback")
                 self.assertEqual(meta["object_generation_attempts"], "1" if should_sleep else "2")
+
+    def test_confirmed_balance_variants_stop_ladder(self):
+        # Observed in production runs 46276738477 and 46484800644.
+        for message in (
+            "Balance too low. One balance must cover $0.0020 to start. You have $0.0000",
+            "This model needs a paid balance above the estimate ($0.0020) to start, and you have $0.0000",
+        ):
+            for prompt in ("adult and child looking at a picture book", ""):
+                with self.subTest(message=message, human=bool(prompt)):
+                    qa = Mock()
+                    with patch.object(visual_pipeline.requests, "get", return_value=self._error(402, message)) as get:
+                        result = self._build(qa, prompt=prompt)
+                    self.assertEqual(get.call_count, 1)
+                    qa.assert_not_called()
+                    self._assert_terminal(result, 0 if prompt else 1, reason_fragment=message.split("$")[0].rstrip())
+
+    def test_balance_variants_keep_other_error_paths(self):
+        for message in (
+            "Balance too low. One balance must cover $0.0020",
+            "This model needs a paid balance above the estimate ($0.0020)",
+        ):
+            for status, body, should_sleep in (
+                (402, "Queue full; " + message, True),
+                (429, message, True),
+                (403, message, False),
+                (402, "Balance too low. Try again", False),
+                (402, "This model needs a paid balance", False),
+            ):
+                with self.subTest(status=status, body=body):
+                    qa = Mock(return_value=_object_pass())
+                    with patch.object(visual_pipeline, "POLLINATIONS_MAX_RETRIES", 3), \
+                            patch.object(visual_pipeline.time, "sleep") as sleep, \
+                            patch.object(visual_pipeline.requests, "get", side_effect=[self._error(status, body), self._image()]) as get:
+                        _, meta = self._build(qa, prompt="")
+                    self.assertEqual(get.call_count, 2)
+                    self.assertEqual(sleep.call_count, int(should_sleep))
+                    qa.assert_called_once()
+                    self.assertEqual(meta["mode"], "ai_object_fallback")
+                    self.assertEqual(meta["object_generation_attempts"], "1" if should_sleep else "2")
+
+    def test_retryable_balance_variant_does_not_trip_circuit(self):
+        for message in (
+            "Balance too low. One balance must cover $0.0020",
+            "This model needs a paid balance above the estimate ($0.0020)",
+        ):
+            with self.subTest(message=message):
+                circuit = visual_pipeline._PollinationsBuildCircuit()
+                error = visual_pipeline.PollinationsImageError(
+                    message, status_code=402, body_hint=message, retryable=True,
+                )
+                success = (BytesIO(b"image"), {})
+                with patch.object(visual_pipeline, "download_pollinations_image_with_meta", side_effect=[error, success]) as download:
+                    with self.assertRaises(visual_pipeline.PollinationsImageError):
+                        circuit.download(prompt="test", token="")
+                    self.assertIsNone(circuit.terminal_error)
+                    self.assertIs(circuit.download(prompt="test", token=""), success)
+                    self.assertEqual(download.call_count, 2)
 
     def test_next_build_is_not_blocked(self):
         qa = Mock(return_value=_object_pass())

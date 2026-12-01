@@ -339,7 +339,11 @@ class _PollinationsBuildCircuit:
             if (
                 exc.status_code == 402
                 and not exc.retryable
-                and re.search(r"\binsufficient balance\b", body)
+                and re.search(
+                    r"\b(?:insufficient balance|balance too low\. one balance must cover|"
+                    r"this model needs a paid balance above the estimate)\b",
+                    body,
+                )
                 and "queue full" not in body
             ):
                 self.terminal_error = exc

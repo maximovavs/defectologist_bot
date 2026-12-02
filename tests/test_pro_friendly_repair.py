@@ -645,6 +645,53 @@ class ProFriendlyAgeHearingSafetyTest(unittest.TestCase):
                 )
                 self.assertEqual(self.validate(card), expected)
 
+    def test_education_stage_and_half_year_ages_require_evidence(self):
+        unsupported = (
+            "детей подготовительной группы",
+            "детей старшей группы детского сада",
+            "учеников первого класса",
+            "учеников 1-го класса",
+            "учеников второго класса",
+            "второклассников",
+            "детей пяти с половиной лет",
+            "детей 5 с половиной лет",
+        )
+        for age in unsupported:
+            for old, new in (
+                ("Игра с коротким словом", f"Игра с коротким словом для {age}"),
+                ("Назовите короткое слово.", f"Для {age} назовите короткое слово."),
+            ):
+                with self.subTest(age=age, section=old):
+                    card = VALID_CARD.replace(old, new)
+                    self.assertEqual(self.validate(card), (False, "pro_age_not_grounded"))
+        # Synthetic evidence sentences, not quotations from a real source.
+        for age, source_age in (
+            ("учеников первого класса", "Activities for first grade students."),
+            ("второклассников", "Activities for second graders."),
+            ("детей пяти с половиной лет", "For children aged 5 and a half years."),
+            ("детей 5 с половиной лет", "For children aged five and a half years."),
+        ):
+            with self.subTest(grounded=age):
+                card = VALID_CARD.replace("Игра с коротким словом", f"Игра с коротким словом для {age}")
+                self.assertEqual(self.validate(card, source_age + " " + EVIDENCE), (True, "ok"))
+        for age, source_age in (
+            ("учеников первого класса", "Activities for kindergarteners."),
+            ("детей подготовительной группы", "Activities for kindergarteners."),
+            ("детей старшей группы", "For children aged 5 years."),
+            ("детей пяти с половиной лет", "For children aged 5 years."),
+        ):
+            with self.subTest(mismatched=age):
+                card = VALID_CARD.replace("Игра с коротким словом", f"Игра с коротким словом для {age}")
+                self.assertEqual(self.validate(card, source_age + " " + EVIDENCE), (False, "pro_age_not_grounded"))
+        for title in (
+            "Игра с коротким словом для логопеда с 10-летним стажем",
+            "Игра с коротким словом для занятий в детском саду",
+            "Игра с коротким словом для занятий в школе",
+            "Игра с коротким словом для групповых занятий",
+        ):
+            with self.subTest(neutral=title):
+                self.assertEqual(self.validate(VALID_CARD.replace("Игра с коротким словом", title)), (True, "ok"))
+
 
 if __name__ == "__main__":
     unittest.main()

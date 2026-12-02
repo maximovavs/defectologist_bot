@@ -2746,7 +2746,11 @@ _PRO_AGE_CATEGORIES = {
     # Education stages are not interchangeable with numeric age ranges.
     "nursery": r"ясельн\w*\s+возраст\w*|ясельник\w*|nursery[- ]aged?",
     "kindergarten": r"детсадов(?:ец|ц\w*)|kindergarteners?|kindergartners?",
-    "first_grade": r"первоклассник\w*|first[- ]graders?",
+    "first_grade": r"первоклассник\w*|(?:перв\w*|1-?(?:го|м|й|ом)?)\s+класс\w*|first[- ]grad(?:e|ers?)",
+    "second_grade": r"второклассник\w*|(?:втор\w*|2-?(?:го|м|й|ом)?)\s+класс\w*|second[- ]grad(?:e|ers?)",
+    # Russian kindergarten groups name age bands; no English term maps to them exactly.
+    "kindergarten_prep_group": r"подготовительн\w*\s+групп\w*",
+    "kindergarten_senior_group": r"старш\w*\s+групп\w*",
     "one_year_group": r"годовасик\w*",
     "infant": r"младен\w*|груднич\w*|грудн\w*\s+(?:возраст\w*|дет\w*|ребен\w*)|infants?|bab(?:y|ies)(?![- ]talk\b)",
     "toddler": r"тоддлер\w*|(?:дет\w*|ребен\w*)\s+раннего\s+возраста|toddlers?",
@@ -2775,6 +2779,14 @@ def _pro_age_claims(text: str) -> set[tuple]:
     value = re.sub(r"\b(?:с|от)\s+рождения\s+(?:и\s+)?до\b", "от 0 до", value)
     value = re.sub(r"\bfrom\s+birth\s+(?:to|through)\b", "from 0 to", value)
     value = re.sub(r"(?<=\d)-?(?:х|ти)\b(?=\s+(?:лет|год|месяц|мес\b))", "", value)
+
+    def half_year(match: re.Match) -> str:
+        number = match[1] if match[1].isdigit() else _PRO_AGE_WORDS.get(match[1], "")
+        return f"{number},5 {match[2]}" if number.isdigit() else match[0]
+
+    value = re.sub(
+        r"\b(\d{1,2}|[a-zа-я]+)\s+(?:с\s+половиной|and\s+a\s+half)\s+(лет|года?|years?)\b", half_year, value
+    )
     value = re.sub(r"\b(до|от|с|младше|старше|после)\s+года\b", r"\1 1 год", value)
     claims = {("category", match.lastgroup) for match in _PRO_AGE_CATEGORY_RE.finditer(value)}
 

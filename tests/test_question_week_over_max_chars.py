@@ -86,6 +86,9 @@ class QuestionWeekOverMaxCharsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(provider.await_count, 2)
         self.assertTrue(ok)
         self.assertEqual(note, "ok:groq_retry")
+        for call in provider.await_args_list:
+            self.assertIn("ТОЧНОСТЬ ПЕРЕДАЧИ ИСТОЧНИКА:", call.args[1])
+            self.assertIn("Не выводи числовой возраст из ступени", call.args[1])
         self.assertLessEqual(len(text), 1000)
         self.assertIn("🧩 Что попробовать сегодня:", text)
         self.assertIn("💡 Что это дает:", text)

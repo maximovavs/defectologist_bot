@@ -4198,6 +4198,31 @@ def _ensure_source_and_link(
     return "\n".join(lines).strip()
 
 
+def _parent_evidence_fidelity_instruction(rubric_format: str, *, is_pro_format: bool) -> str:
+    if is_pro_format or rubric_format not in {"thematic_parents", "question_week"}:
+        return ""
+    instruction = (
+        "\nТОЧНОСТЬ ПЕРЕДАЧИ ИСТОЧНИКА:\n"
+        "Сохраняй связанные действия выбранного приема в исходном порядке, включая предусмотренный EVIDENCE "
+        "ответ взрослого на инициативу ребенка и повторный обмен репликами. "
+        "Если для этого приема EVIDENCE задает длительность, верхнюю границу или условие окончания, сохрани их смысл: "
+        "«до» не означает обязательное ожидание всего интервала. "
+        "При сокращении убирай вводные слова и лишние примеры, а не существенные шаги и условия. "
+        "Не добавляй отсутствующие в EVIDENCE действия, числа или ограничения.\n"
+    )
+    if rubric_format == "thematic_parents":
+        return instruction + (
+            "Если EVIDENCE связывает выбранные действия с домашним или первым языком, сохрани это условие в самих шагах "
+            "даже при иной теме. Не добавляй языковое условие без опоры в EVIDENCE и не меняй заголовки формата.\n"
+        )
+    return instruction + (
+        "Не приравнивай иностранные образовательные ступени к российским. В американском школьном контексте "
+        "kindergarten передавай как школьный этап kindergarten перед первым классом, а не как российский детский сад. "
+        "Если система образования неясна, сохрани исходное название без догадок о местном эквиваленте. "
+        "Не выводи числовой возраст из ступени; согласуй заголовок, вопрос, ответ и домашний шаг с тем же контекстом EVIDENCE.\n"
+    )
+
+
 def _build_generation_prompt_raw(
     day_key: str,
     rubric_title: str,
@@ -4224,6 +4249,7 @@ def _build_generation_prompt_raw(
         rules += "\n" + PARENT_RUSSIAN_PHONEME_PROMPT_RULE + "\n"
     if not is_pro_format and rf in PARENT_CONTENT_FORMATS:
         rules += "\n" + PARENT_EDITORIAL_PROMPT_RULE + "\n"
+    rules += _parent_evidence_fidelity_instruction(rf, is_pro_format=is_pro_format)
     if evidence_prevalidated:
         rules = _remove_general_no_data_rules_for_prevalidated_evidence(rules)
 

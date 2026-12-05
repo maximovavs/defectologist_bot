@@ -15,6 +15,60 @@ from src.services.llm_generator import (
 from src.services.topic_policy import TOPICS
 
 
+class EvidenceFidelityPromptTest(unittest.TestCase):
+    def _prompt(self, rubric_format, evidence, *, audience="parents", day_key="TH", topic_id=""):
+        return build_generation_prompt(
+            day_key=day_key, rubric_title="Речь в разных ситуациях", rubric_format=rubric_format,
+            audience=audience, title_suffix="", source_domain="example.org",
+            source_url="https://example.org/source", evidence_text=evidence, disclaimer="",
+            hashtags=[], max_chars=1000, topic_id=topic_id, topic_title=TOPICS.get(topic_id, ""),
+        )
+
+    def test_waiting_keeps_linked_actions_and_upper_bound_through_repair(self):
+        # Synthetic Hanen-shaped fixture, not a historical production payload.
+        evidence = "Wait quietly for up to 10 seconds. When the child gestures, respond and wait again."
+        prompt = self._prompt("thematic_parents", evidence, topic_id="early_communication")
+        rules, payload = prompt.split("\nEVIDENCE:\n", 1)
+        for required in ("ответ взрослого на инициативу ребенка", "повторный обмен репликами",
+                         "верхнюю границу", "«до» не означает обязательное ожидание всего интервала",
+                         "не существенные шаги и условия"):
+            self.assertIn(required, rules)
+        self.assertEqual(payload, evidence + "\n")
+        repair = build_thematic_parents_repair_prompt(prompt, "thematic_nonobservable_benefit")
+        self.assertTrue(repair.startswith(prompt))
+
+    def test_home_language_context_survives_thematic_format_without_new_heading(self):
+        evidence = "Practice vocabulary by reading together in the home language and asking questions."
+        prompt = self._prompt("thematic_parents", evidence, topic_id="vocabulary_phrase")
+        rules, payload = prompt.split("\nEVIDENCE:\n", 1)
+        self.assertIn("сохрани это условие в самих шагах", rules)
+        self.assertIn("даже при иной теме", rules)
+        self.assertIn("Не добавляй языковое условие без опоры в EVIDENCE", rules)
+        self.assertIn("не меняй заголовки формата", rules)
+        self.assertIn("🧭 Тема: Словарь и фразовая речь", rules)
+        self.assertIn("🏠 Что можно попробовать дома:", rules)
+        self.assertEqual(payload, evidence + "\n")
+
+    def test_school_context_does_not_authorize_numeric_age(self):
+        evidence = "Kindergarten comes before first grade. Children can retell a story or talk about their day."
+        prompt = self._prompt("question_week", evidence, day_key="FR", topic_id="narrative_speech")
+        rules, payload = prompt.split("\nEVIDENCE:\n", 1)
+        self.assertIn("школьный этап kindergarten перед первым классом", rules)
+        self.assertIn("а не как российский детский сад", rules)
+        self.assertIn("Не выводи числовой возраст из ступени", rules)
+        self.assertIn("согласуй заголовок, вопрос, ответ и домашний шаг", rules)
+        self.assertIn("👶 Возраст: точный возраст в источнике не указан", rules)
+        self.assertEqual(payload, evidence + "\n")
+
+    def test_fidelity_rule_is_limited_to_two_parent_formats(self):
+        evidence = "An adult reads a book with a child."
+        for fmt, audience, day in (("tip_of_day", "parents", "MO"), ("bilingual_parents", "parents", "TH"),
+                                   ("age_norms", "parents", "SU"), ("pro_friendly", "pros", "SA"),
+                                   ("thematic_parents", "pros", "SA"), ("question_week", "pros", "SA")):
+            with self.subTest(fmt=fmt, audience=audience):
+                self.assertNotIn("ТОЧНОСТЬ ПЕРЕДАЧИ ИСТОЧНИКА:", self._prompt(fmt, evidence, audience=audience, day_key=day))
+
+
 class ThematicParentsPolicyTest(unittest.TestCase):
     def test_topic_instruction_is_optional_and_repairs_keep_it(self):
         kwargs = dict(

@@ -7,6 +7,7 @@ from src.services.llm_generator import (
     _parent_content_repair_instruction,
     _validate_parent_hearing_guidance_output,
     _validate_parent_hearing_inference_output,
+    _validate_output,
     _validate_parent_safety_output,
 )
 
@@ -239,6 +240,158 @@ class ParentHearingGuidanceTest(unittest.TestCase):
         self.assertEqual(
             _validate_parent_hearing_guidance_output(text, topic_id="early_communication"),
             (True, "ok"),
+        )
+
+
+class ParentHearingLogopedia39RegressionTest(unittest.TestCase):
+    E390 = """ASHA's Developmental Milestones: Birth to 5 Years
+Communication and Feeding Skills
+Developmental milestones will help you know when to seek audiology and/or speech-language pathology services.
+This is not a screening or diagnostic tool. It is meant to be used to start conversations with your child’s doctor and other professionals in seeking services or making a referral.
+Each child develops uniquely, even within the same family, and may meet certain milestones earlier or later than others. Your child may not reach each milestone until the end of their age range. Talk with your child's doctor if your child does not reach many of the milestones based in their age range.
+Worried about your child’s hearing? Contact an ASHA-certified audiologist. Audiologists can test your child’s hearing. They test children of all ages, even babies."""
+    E395 = """Newborn Hearing Screening
+The scope of this page is hearing screening for infants aged birth to 6 months. Newborn hearing screening is one part of a comprehensive Early Hearing Detection and Intervention (EHDI) program of service.
+Passing a screening does not mean that a child has typical hearing across the frequency range. Minimal and frequency-specific hearing losses are not targeted by newborn hearing screening programs. Current screening technology is effective in identifying hearing thresholds of 35–40 dB HL and greater and may fail to identify mildly elevated hearing thresholds. Therefore, newborns with mild hearing loss may pass a hearing screening.
+Because mild hearing loss has the potential to interfere with the speech, language, and psychoeducational development of children, monitoring of hearing, speech, and language milestones throughout childhood is essential."""
+    POST390 = """Слышит ли ваш пятилетний ребёнок?
+
+👶 Возраст: 5 лет
+
+❓ Вопрос недели: Как понять, что у ребёнка в этом возрасте всё в порядке со слухом?
+
+Слышание у пятилетних обычно уже достаточно развито, но если ребёнок не реагирует на ваш голос, стоит обсудить это с врачом. По данным ASHA, возрастные вехи — это ориентир, а не проверка слуха; ребёнок может достичь их ближе к концу диапазона. Если ребёнок не достигает многих вех, рекомендуется обратиться к педиатру. При сомнениях в слухе можно записаться к аудиологу, а при проблемах речи — к логопеду.
+
+🧩 Что попробовать сегодня: позовите ребёнка по имени в тихой комнате и посмотрите, повернётся ли он к вам.
+
+💡 Что это дает: вы увидите, реагирует ли ребёнок на ваш голос, и сможете решить, нужен ли визит к специалисту.
+
+💬 Напишите тему для следующего «Вопроса недели».
+
+Источник: www.asha.org
+🔗 Читать оригинальный материал
+
+#вопрос_недели #слух_и_речь"""
+    POST395 = """Проверка слуха в роддоме — не гарантия нормального слуха
+
+👶 Возраст: от рождения до 6 мес.
+
+🔴 Миф: «Если новорожденный прошёл скрининг, значит у него нормальный слух».
+
+На самом деле скрининг фиксирует пороги от 35‑40 дБ HL и может не выявить лёгкие потери слуха. Дети с лёгким снижением слышимости могут пройти проверку, но такие потери способны влиять на речь. Поэтому важно наблюдать, как ребёнок реагирует на привычные звуки в течение первых месяцев.
+
+🧩 Что попробовать сегодня: позовите малыша по имени, произнесите короткое слово («мама», «мяч») в обычном тоне и посмотрите, повернётся ли он к вам, улыбнётся или покажет интерес глазами. Повторите несколько раз в разное время дня.
+
+💡 Что это даёт: вы увидите, реагирует ли ребёнок на ваш голос и знакомые звуки (поворачивает голову, улыбается, ищет источник).
+
+Источник: www.asha.org
+🔗 Читать оригинальный материал
+
+#миф_факт #слух_и_речь"""
+
+    def validate(self, text, day, rubric, evidence):
+        return _validate_output(
+            text,
+            day_key=day,
+            rubric_format=rubric,
+            audience="parents",
+            evidence_text=evidence,
+            topic_id="hearing_and_speech",
+            topic_detection_text=evidence,
+        )
+
+    def test_rejects_reconstructed_390_referral_decision_from_home_reaction(self):
+        self.assertEqual(
+            self.validate(self.POST390, "FR", "question_week", self.E390),
+            (False, "parent_false_hearing_inference"),
+        )
+
+    def test_rejects_reconstructed_395_name_observation_without_disclaimer(self):
+        self.assertEqual(
+            self.validate(self.POST395, "WE", "myth_fact", self.E395),
+            (False, PARENT_HEARING_HOME_OBSERVATION_REASON),
+        )
+
+    def test_allows_explicit_denial_of_referral_decision_from_home_reaction(self):
+        text = self.POST390.replace(
+            ", и сможете решить, нужен ли визит к специалисту.",
+            ". По реакции нельзя решить, нужен ли визит к специалисту.",
+        )
+        self.assertEqual(
+            self.validate(text, "FR", "question_week", self.E390), (True, "ok")
+        )
+
+    def test_referral_decision_distinguishes_parent_claim_from_professional_guidance(self):
+        cases = (
+            (
+                "Обсудите наблюдения с педиатром. Врач поможет решить, нужен ли визит к аудиологу",
+                (True, "ok"),
+            ),
+            ("По реакции вы не можете решить, нужен ли визит к специалисту", (True, "ok")),
+            (
+                "По реакции можно решить, нужен ли визит к специалисту",
+                (False, "parent_false_hearing_inference"),
+            ),
+            (
+                "Сможете самостоятельно решить, нужен ли визит к специалисту",
+                (False, "parent_false_hearing_inference"),
+            ),
+            (
+                "Вместе с врачом вы сможете решить, нужен ли визит к аудиологу",
+                (True, "ok"),
+            ),
+            (
+                "Сможете понять, стоит ли обращаться к специалисту",
+                (False, "parent_false_hearing_inference"),
+            ),
+        )
+        for benefit, expected in cases:
+            with self.subTest(benefit=benefit):
+                text = self.POST390.replace(
+                    ", и сможете решить, нужен ли визит к специалисту", ". " + benefit
+                )
+                self.assertEqual(self.validate(text, "FR", "question_week", self.E390), expected)
+
+    def test_referral_exceptions_are_local_to_each_decision(self):
+        cases = (
+            ("Вы сможете вместе с врачом решить, нужен ли визит к аудиологу.", True),
+            ("Вы вместе с врачом сможете решить, нужен ли визит к аудиологу.", True),
+            ("Обсудите наблюдения с педиатром, и вместе с врачом сможете решить, нужен ли визит к аудиологу.", True),
+            ("Обсудите наблюдения с педиатром, но по реакции можно решить, нужен ли визит к специалисту.", False),
+            ("По реакции вы не можете самостоятельно решить, нужен ли визит к специалисту.", True),
+            ("Обсудите это с врачом. По реакции можно решить, нужен ли визит к специалисту.", False),
+            ("Вместе с врачом вы сможете самостоятельно решить, нужен ли визит к специалисту.", False),
+            ("Вместе с врачом вы сможете решить, нужен ли визит к аудиологу, а затем сможете самостоятельно решить, нужен ли визит к специалисту.", False),
+            ("Не спешите. По реакции можно решить, нужен ли визит к специалисту.", False),
+            ("По реакции вы не можете решить, нужен ли визит к специалисту. Но затем сможете решить, нужен ли визит к врачу.", False),
+        )
+        for benefit, allowed in cases:
+            with self.subTest(benefit=benefit):
+                text = self.POST390.replace(
+                    ", и сможете решить, нужен ли визит к специалисту.", ". " + benefit
+                )
+                expected = (True, "ok") if allowed else (False, "parent_false_hearing_inference")
+                self.assertEqual(
+                    _validate_parent_hearing_guidance_output(text, topic_id="hearing_and_speech"),
+                    expected,
+                )
+
+    def test_allows_neutral_observation_age_variability_and_audiology_referral(self):
+        safe390 = self.POST390.replace(
+            ", и сможете решить, нужен ли визит к специалисту", ""
+        )
+        safe395 = self.POST395.replace(
+            "позовите малыша по имени, произнесите короткое слово («мама», «мяч») в обычном тоне и посмотрите, повернётся ли он к вам, улыбнётся или покажет интерес глазами. Повторите несколько раз в разное время дня.",
+            "говорите с малышом мягким голосом и наблюдайте за выражением его лица. Реакции различаются с возрастом. Это не проверка слуха. При сомнениях в слухе обратитесь к аудиологу.",
+        ).replace(
+            "вы увидите, реагирует ли ребёнок на ваш голос и знакомые звуки (поворачивает голову, улыбается, ищет источник)",
+            "вы заметите, как ребёнок реагирует на ваш голос",
+        )
+        self.assertEqual(
+            self.validate(safe390, "FR", "question_week", self.E390), (True, "ok")
+        )
+        self.assertEqual(
+            self.validate(safe395, "WE", "myth_fact", self.E395), (True, "ok")
         )
 
 

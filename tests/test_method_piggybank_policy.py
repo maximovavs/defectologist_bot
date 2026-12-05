@@ -23,6 +23,9 @@ EXPECTED_METHOD_SOURCES = {
     "nationwide_birth_to_3_language_activities",
     "nationwide_baby_talk_parentese",
     "asha_school_readiness_language_activities",
+    "nlg_understanding_language_activities",
+    "nlg_developing_spoken_language_activities",
+    "healthychildren_road_trip_language_games",
 }
 
 

@@ -208,6 +208,24 @@ sources:
     urls:
       - "https://www.asha.org/news/2023/how-to-build-back-to-school-readiness/"
 
+  - id: nlg_understanding_language_activities
+    name: "NLG NHS — Understanding language"
+    type: static
+    urls:
+      - "https://www.nlg.nhs.uk/resources/understanding-language/"
+
+  - id: nlg_developing_spoken_language_activities
+    name: "NLG NHS — Developing spoken language"
+    type: static
+    urls:
+      - "https://www.nlg.nhs.uk/resources/developing-spoken-language/"
+
+  - id: healthychildren_road_trip_language_games
+    name: "HealthyChildren (AAP) — Road trip play ideas"
+    type: static
+    urls:
+      - "https://www.healthychildren.org/English/family-life/power-of-play/Pages/Road-Trip-Play-Ideas-for-Backseat-Fun.aspx"
+
   - id: asha_practice_portal_multilingual_service_delivery
     name: "ASHA — Practice Portal (Multilingual Service Delivery)"
     type: static

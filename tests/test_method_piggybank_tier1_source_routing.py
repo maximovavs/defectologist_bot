@@ -16,6 +16,9 @@ ADDED_TIER1_SOURCE_IDS = {
     "nationwide_birth_to_3_language_activities",
     "nationwide_baby_talk_parentese",
     "asha_school_readiness_language_activities",
+    "nlg_understanding_language_activities",
+    "nlg_developing_spoken_language_activities",
+    "healthychildren_road_trip_language_games",
 }
 LEGACY_NON_TIER1_DOMAINS = {
     "logopedy.ru",
@@ -153,6 +156,9 @@ class MethodPiggybankTier1SourceRoutingTest(unittest.TestCase):
             "nationwide_birth_to_3_language_activities": "https://www.nationwidechildrens.org/family-resources-education/700childrens/2017/05/speech-and-communication-development-birth-to-3-years",
             "nationwide_baby_talk_parentese": "https://www.nationwidechildrens.org/family-resources-education/700childrens/2025/07/baby-talk-vs-parentese",
             "asha_school_readiness_language_activities": "https://www.asha.org/news/2023/how-to-build-back-to-school-readiness/",
+            "nlg_understanding_language_activities": "https://www.nlg.nhs.uk/resources/understanding-language/",
+            "nlg_developing_spoken_language_activities": "https://www.nlg.nhs.uk/resources/developing-spoken-language/",
+            "healthychildren_road_trip_language_games": "https://www.healthychildren.org/English/family-life/power-of-play/Pages/Road-Trip-Play-Ideas-for-Backseat-Fun.aspx",
         }
         urls = [registry[source_id]["urls"][0] for source_id in expected]
         self.assertEqual(len(urls), len(set(urls)))

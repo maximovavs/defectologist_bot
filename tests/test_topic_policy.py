@@ -137,6 +137,64 @@ class TopicPolicyTest(unittest.TestCase):
         self.assertTrue(configured)
         self.assertTrue(configured.issubset(registered))
 
+    def test_method_piggybank_confirmed_sources_receive_topic_priority(self):
+        topic_sources = publisher.load_topic_source_ids()
+        fallback = {
+            "source_id": "asha_school_readiness_language_activities",
+            "title": "",
+            "summary": "",
+            "link": "https://www.asha.org/news/2023/how-to-build-back-to-school-readiness/",
+        }
+        cases = (
+            ("phonemic_awareness", "asha_communication_milestones_3_to_4", "3-to-4"),
+            ("grammar", "asha_communication_milestones_4_to_5", "4-to-5"),
+        )
+        for topic_id, source_id, age_slug in cases:
+            with self.subTest(topic_id=topic_id):
+                candidate = {
+                    "source_id": source_id,
+                    "title": "",
+                    "summary": "",
+                    "link": (
+                        "https://www.asha.org/public/developmental-milestones/"
+                        f"communication-milestones-{age_slug}-years/"
+                    ),
+                }
+                candidates = [fallback, candidate]
+                self.assertEqual(
+                    rank_candidates_for_topic(candidates, topic_id, set()),
+                    candidates,
+                )
+                self.assertEqual(
+                    rank_candidates_for_topic(candidates, topic_id, topic_sources[topic_id]),
+                    [candidate, fallback],
+                )
+
+    def test_method_piggybank_topic_priority_does_not_replace_evidence_routing(self):
+        topic_sources = publisher.load_topic_source_ids()
+        cases = (
+            ("phonemic_awareness", "asha_communication_milestones_3_to_4", "Use rhyming words."),
+            ("grammar", "asha_communication_milestones_4_to_5", "Uses at least one irregular plural form."),
+        )
+        for topic_id, source_id, evidence in cases:
+            with self.subTest(topic_id=topic_id):
+                self.assertEqual(
+                    publisher._resolve_effective_topic_id(
+                        "method_piggybank", source_id, topic_id, evidence, topic_sources,
+                    ),
+                    (topic_id, ""),
+                )
+                for probe, expected in (
+                    ("Play together and take a break.", ""),
+                    ("Practice expressive vocabulary.", "vocabulary_phrase"),
+                ):
+                    self.assertEqual(
+                        publisher._resolve_effective_topic_id(
+                            "method_piggybank", source_id, topic_id, probe, topic_sources,
+                        ),
+                        (expected, ""),
+                    )
+
     def test_ranking_prefers_source_and_keyword_without_dropping_candidates(self):
         candidates = [
             {"source_id": "other", "title": "Общая статья", "link": "https://example.org/general"},

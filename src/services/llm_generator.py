@@ -3213,12 +3213,33 @@ PARENT_HEARING_LOGOPED_CHECK_RE = re.compile(
     re.IGNORECASE,
 )
 PARENT_HEARING_HOME_OBSERVATION_RE = re.compile(
-    r"(?:назов\w*.{0,35}(?:имя|по\s+имени)|позов\w*.{0,35}(?:имя|ребен\w*)|"
+    r"(?:назов\w*.{0,35}(?:имя|по\s+имени)|позов\w*.{0,35}(?:имя|по\s+имени|ребен\w*)|"
     r"изда\w*.{0,35}(?:звук\w*|шум\w*)|проигра\w*.{0,35}звук\w*|"
     r"постуч\w*.{0,40}(?:колокольчик\w*|погремушк\w*)|"
     r"позвен\w*.{0,40}(?:колокольчик\w*|погремушк\w*))"
     r".{0,180}(?:понаблюда\w*|наблюда\w*|реагир\w*|реакц\w*|"
     r"поворачива\w*|поверн\w*|отклик\w*)",
+    re.IGNORECASE,
+)
+PARENT_HEARING_JOINT_REFERRAL_CONTEXT = (
+    r"(?:вместе|совместно)\s+с\s+(?:врачом|педиатром|аудиологом|сурдологом|лор-врачом)"
+)
+PARENT_HEARING_HOME_REFERRAL_DECISION_RE = re.compile(
+    r"\b(?:(?:сможете|можете|можно)\s+"
+    r"(?:самостоятельно\s+|сами\s+|(?P<joint>" + PARENT_HEARING_JOINT_REFERRAL_CONTEXT + r")\s+)?"
+    r"(?:решить|определить|понять)|решите|определите|поймете)"
+    r"[^.!?;]{0,45}?(?:(?:нужен|нужна|нужно|требу\w*)[^.!?;]{0,30}?"
+    r"(?:визит\w*|обращени\w*)|стоит\s+ли\s+обращаться)"
+    r"[^.!?;]{0,40}?(?:специалист\w*|врач\w*|аудиолог\w*)",
+    re.IGNORECASE,
+)
+PARENT_HEARING_JOINT_REFERRAL_PREFIX_RE = re.compile(
+    r"(?:(?:и|а|затем|тогда)\s+)?(?:вы\s+)?"
+    + PARENT_HEARING_JOINT_REFERRAL_CONTEXT + r"(?:\s+вы)?",
+    re.IGNORECASE,
+)
+PARENT_HEARING_INDEPENDENT_REFERRAL_RE = re.compile(
+    r"\b(?:самостоятельно|сами|без\s+(?:врача|педиатра|аудиолога|сурдолога))\b",
     re.IGNORECASE,
 )
 PARENT_HEARING_NONDIAGNOSTIC_OBSERVATION_RE = re.compile(
@@ -3258,10 +3279,23 @@ def _validate_parent_hearing_guidance_output(
     if PARENT_HEARING_LOGOPED_CHECK_RE.search(blob):
         return False, PARENT_HEARING_SPECIALIST_ROUTING_REASON
 
-    if (
-        PARENT_HEARING_HOME_OBSERVATION_RE.search(blob)
-        and not PARENT_HEARING_NONDIAGNOSTIC_OBSERVATION_RE.search(blob)
-    ):
+    home_observation = PARENT_HEARING_HOME_OBSERVATION_RE.search(blob)
+    if home_observation:
+        for decision in PARENT_HEARING_HOME_REFERRAL_DECISION_RE.finditer(
+            blob, home_observation.end()
+        ):
+            # Keep exceptions local to this decision, not to the whole post.
+            prefix = re.split(r"[.!?;,:]", blob[:decision.start()])[-1]
+            if PARENT_HEARING_NEGATED_INFERENCE_RE.search(prefix):
+                continue
+            joint = decision.group("joint") or PARENT_HEARING_JOINT_REFERRAL_PREFIX_RE.fullmatch(
+                prefix.strip()
+            )
+            if joint and not PARENT_HEARING_INDEPENDENT_REFERRAL_RE.search(decision.group()):
+                continue
+            return False, "parent_false_hearing_inference"
+
+    if home_observation and not PARENT_HEARING_NONDIAGNOSTIC_OBSERVATION_RE.search(blob):
         return False, PARENT_HEARING_HOME_OBSERVATION_REASON
 
     return True, "ok"

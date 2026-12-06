@@ -75,6 +75,7 @@ audiences:
           - "cincinnatichildrens_language_development"
           - "cdc_developmental_milestones"
           - "fraser_parent_speech_tips"
+          - "raisingchildren_toddler_talking"
         format: "exercise_steps"
         media: ["image_card"]
 

@@ -137,6 +137,36 @@ class TopicPolicyTest(unittest.TestCase):
         self.assertTrue(configured)
         self.assertTrue(configured.issubset(registered))
 
+    def test_targeted_source_expansion_keeps_rubric_and_topic_scope(self):
+        source_id = "raisingchildren_toddler_talking"
+        nlg_id = "nlg_developing_spoken_language_activities"
+        sources = publisher.load_sources()
+        mapping = publisher.load_topic_source_ids()
+        rubrics = yaml.safe_load((ROOT / "config" / "rubrics.yml").read_text())["audiences"]
+        url = (
+            "https://raisingchildren.net.au/toddlers/connecting-communicating/"
+            "communicating/toddlers-talking"
+        )
+        self.assertEqual(
+            [sid for sid, source in sources.items() if url in (source.urls or [source.url])],
+            [source_id],
+        )
+        self.assertEqual(sources[source_id].type, "static")
+        for sid, expected_rubric, expected_topic in (
+            (source_id, "play_and_speak", "everyday_communication"),
+            (nlg_id, "method_piggybank", "grammar"),
+        ):
+            with self.subTest(source_id=sid):
+                self.assertEqual(
+                    [r["id"] for aud in rubrics.values() for r in aud["rubrics"]
+                     if sid in r.get("sources", [])],
+                    [expected_rubric],
+                )
+                self.assertEqual(
+                    [topic for topic, ids in mapping.items() if sid in ids],
+                    [expected_topic],
+                )
+
     def test_method_piggybank_confirmed_sources_receive_topic_priority(self):
         topic_sources = publisher.load_topic_source_ids()
         fallback = {

@@ -361,6 +361,12 @@ sources:
       - "https://raisingchildren.net.au/babies/connecting-communicating/bilingualism-multilingualism/raising-bilingual-children-tips"
       - "https://raisingchildren.net.au/babies/connecting-communicating/bilingualism-multilingualism/bilingualism"
 
+  - id: raisingchildren_toddler_talking
+    name: "Raising Children Network — Toddler talking"
+    type: static
+    urls:
+      - "https://raisingchildren.net.au/toddlers/connecting-communicating/communicating/toddlers-talking"
+
   - id: habilnet_bilingual_parents
     name: "HaBilNet — Bilingual parenting Q&A"
     type: static

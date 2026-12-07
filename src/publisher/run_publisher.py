@@ -527,6 +527,54 @@ def sha1(s: str) -> str:
     return hashlib.sha1(s.encode("utf-8")).hexdigest()
 
 
+def _log_publication_receipt(
+    *,
+    state_scope: str,
+    rubric_id: str,
+    audience: str,
+    preferred_topic_id: str,
+    effective_topic_id: str,
+    candidate_source_id: str,
+    canonical_url: str,
+    post_message_id: Optional[int],
+    body_hash: str,
+    evidence_hash: str,
+    display_plain: str,
+    visual_mode: Optional[str],
+) -> None:
+    """Best-effort Telegram acknowledgement, not a database commit receipt."""
+    if DRY_RUN or type(post_message_id) is not int or post_message_id <= 0:
+        return
+    try:
+        run_id = os.getenv("GITHUB_RUN_ID", "")
+        run_attempt = os.getenv("GITHUB_RUN_ATTEMPT", "")
+        receipt = {
+            "version": 1,
+            "status": "telegram_confirmed",
+            "scope": state_scope,
+            "run_id": run_id if re.fullmatch(r"[1-9][0-9]{0,19}", run_id) else None,
+            "run_attempt": run_attempt if re.fullmatch(r"[1-9][0-9]{0,9}", run_attempt) else None,
+            "rubric_id": rubric_id,
+            "audience": audience,
+            "preferred_topic_id": preferred_topic_id or None,
+            "effective_topic_id": effective_topic_id or None,
+            "source_id": candidate_source_id,
+            # Canonical paths can contain credentials as well as query strings.
+            "canonical_url": None,
+            "canonical_url_sha256": hashlib.sha256(canonical_url.encode("utf-8")).hexdigest(),
+            # Caption ID, or text-message ID after both split parts succeed.
+            "telegram_text_message_id": post_message_id,
+            "body_hash_sha1_normalized_plain": body_hash,
+            "evidence_hash_sha1_normalized_factual": evidence_hash,
+            "display_plain_sha256": hashlib.sha256(display_plain.encode("utf-8")).hexdigest(),
+            "visual_mode": visual_mode or None,
+        }
+        print("[PUBLICATION_RECEIPT] " + json.dumps(receipt, sort_keys=True), flush=True)
+    except Exception:
+        # Diagnostics must not change delivery, recording or retry outcomes.
+        pass
+
+
 def get_local_now(tzname: str) -> datetime:
     return datetime.now(tz=tz.gettz(tzname))
 
@@ -3515,6 +3563,21 @@ async def amain() -> None:
                             print(f"[STOP] max_skips_per_rubric reached for {rubric_id}", flush=True)
                             break
                         continue
+
+                    _log_publication_receipt(
+                        state_scope=state_scope,
+                        rubric_id=rubric_id,
+                        audience=aud,
+                        preferred_topic_id=preferred_topic_id,
+                        effective_topic_id=effective_topic_id,
+                        candidate_source_id=candidate_source_id,
+                        canonical_url=canon,
+                        post_message_id=post_message_id,
+                        body_hash=body_hash,
+                        evidence_hash=evidence_hash,
+                        display_plain=display_plain,
+                        visual_mode=visual_meta.get("mode"),
+                    )
 
                     store.record_publication(
                         canonical_url=canon,

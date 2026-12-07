@@ -263,5 +263,104 @@ class TelegramVisualDeliveryTest(unittest.TestCase):
         self.assertNotIn("deleteMessage", [call.args[0] for call in request.call_args_list])
 
 
+    def _receipt_args(self):
+        return dict(
+            state_scope="prod", rubric_id="age_norms", audience="parents",
+            preferred_topic_id="speech_sounds", effective_topic_id="",
+            candidate_source_id="cdc_developmental_milestones",
+            canonical_url="https://www.cdc.gov/example",
+            post_message_id=707, body_hash="a" * 40, evidence_hash="b" * 40,
+            display_plain="Private test body\n\nFooter", visual_mode="text_fallback",
+        )
+
+    def test_receipt_distinguishes_topics_hashes_and_run_identity(self):
+        args = self._receipt_args()
+        with patch.object(publisher, "DRY_RUN", False), patch.dict(
+            publisher.os.environ, {"GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "2"}
+        ), patch("builtins.print") as log:
+            publisher._log_publication_receipt(**args)
+        log.assert_called_once()
+        line = log.call_args.args[0]
+        self.assertTrue(line.startswith("[PUBLICATION_RECEIPT] "))
+        receipt = publisher.json.loads(line.split(" ", 1)[1])
+        self.assertEqual(receipt["status"], "telegram_confirmed")
+        self.assertEqual(receipt["scope"], "prod")
+        self.assertEqual((receipt["run_id"], receipt["run_attempt"]), ("123", "2"))
+        self.assertEqual(receipt["rubric_id"], args["rubric_id"])
+        self.assertEqual(receipt["audience"], args["audience"])
+        self.assertEqual(receipt["preferred_topic_id"], "speech_sounds")
+        self.assertIsNone(receipt["effective_topic_id"])
+        self.assertEqual(receipt["source_id"], args["candidate_source_id"])
+        self.assertIsNone(receipt["canonical_url"])
+        self.assertEqual(receipt["telegram_text_message_id"], 707)
+        self.assertEqual(receipt["body_hash_sha1_normalized_plain"], "a" * 40)
+        self.assertEqual(receipt["evidence_hash_sha1_normalized_factual"], "b" * 40)
+        self.assertEqual(
+            receipt["display_plain_sha256"],
+            publisher.hashlib.sha256(args["display_plain"].encode("utf-8")).hexdigest(),
+        )
+        self.assertEqual(receipt["visual_mode"], "text_fallback")
+        self.assertNotIn("Private test body", line)
+        self.assertNotIn("chat_id", receipt)
+
+    def test_receipt_redacts_url_credentials_and_unknown_run_metadata(self):
+        args = self._receipt_args()
+        args.update(canonical_url="https://user:secret@example.com/p?token=hidden#private")
+        with patch.object(publisher, "DRY_RUN", False), patch.dict(
+            publisher.os.environ, {"GITHUB_RUN_ID": "sensitive", "GITHUB_RUN_ATTEMPT": ""}
+        ), patch("builtins.print") as log:
+            publisher._log_publication_receipt(**args)
+        line = log.call_args.args[0]
+        receipt = publisher.json.loads(line.split(" ", 1)[1])
+        self.assertIsNone(receipt["canonical_url"])
+        self.assertEqual(
+            receipt["canonical_url_sha256"],
+            publisher.hashlib.sha256(args["canonical_url"].encode("utf-8")).hexdigest(),
+        )
+        self.assertIsNone(receipt["run_id"])
+        self.assertIsNone(receipt["run_attempt"])
+        for secret in ("user:secret", "token=hidden", "#private", "sensitive"):
+            self.assertNotIn(secret, line)
+
+    def test_receipt_does_not_confirm_dry_run_or_invalid_message_id(self):
+        with patch("builtins.print") as log:
+            for dry_run, message_id in ((True, 707), (False, None), (False, True), (False, 0), (False, -1), (False, "707")):
+                args = self._receipt_args()
+                args["post_message_id"] = message_id
+                with patch.object(publisher, "DRY_RUN", dry_run):
+                    publisher._log_publication_receipt(**args)
+            log.assert_not_called()
+
+    def test_receipt_does_not_expose_secret_in_url_path(self):
+        args = self._receipt_args()
+        args["canonical_url"] = "https://example.com/bot123456789:synthetic-secret/article"
+        with patch.object(publisher, "DRY_RUN", False), patch("builtins.print") as log:
+            publisher._log_publication_receipt(**args)
+        line = log.call_args.args[0]
+        receipt = publisher.json.loads(line.split(" ", 1)[1])
+        self.assertIsNone(receipt["canonical_url"])
+        self.assertEqual(
+            receipt["canonical_url_sha256"],
+            publisher.hashlib.sha256(args["canonical_url"].encode("utf-8")).hexdigest(),
+        )
+        self.assertNotIn("synthetic-secret", line)
+
+    def test_receipt_logging_failure_is_nonfatal(self):
+        with patch.object(publisher, "DRY_RUN", False), patch("builtins.print", side_effect=OSError):
+            self.assertIsNone(publisher._log_publication_receipt(**self._receipt_args()))
+
+    def test_receipt_is_after_send_and_before_store_only_in_live_branch(self):
+        source = inspect.getsource(publisher.amain)
+        send_at = source.index("post_message_id = send_post_with_visual(")
+        receipt_at = source.index("_log_publication_receipt(", send_at)
+        record_at = source.index("store.record_publication(", send_at)
+        self.assertLess(send_at, receipt_at)
+        self.assertLess(receipt_at, record_at)
+        self.assertEqual(source.count("_log_publication_receipt("), 1)
+        self.assertIn("continue", source[send_at:receipt_at])
+        self.assertIn("raise", source[send_at:receipt_at])
+        self.assertIn("post_message_id=post_message_id", source[receipt_at:record_at])
+
+
 if __name__ == "__main__":
     unittest.main()

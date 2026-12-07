@@ -87,6 +87,235 @@ class DurableDeliveryStateTest(unittest.TestCase):
         self.assertEqual(len(attempts), 1)
         return attempts[0]
 
+    def test_module_entrypoint_installs_delivery_hooks_in_fresh_process(self):
+        import subprocess
+        import sys
+        import textwrap
+
+        # Execute the real -m entrypoint, but intercept asyncio.run before
+        # amain can scan sources or contact a provider. All sends are mocked.
+        boot = Path(self.tmp.name) / "boot"
+        boot.mkdir()
+        (boot / "sitecustomize.py").write_text(textwrap.dedent('''
+            import os
+            try:
+                import asyncio
+                import socket
+                import sqlite3
+                import sys
+                import types
+                from io import BytesIO
+                from pathlib import Path
+                from tempfile import TemporaryDirectory
+                from unittest.mock import Mock, patch
+
+                def no_network(*args, **kwargs):
+                    raise AssertionError("network forbidden in delivery probe")
+                socket.socket.connect = no_network
+                socket.socket.connect_ex = no_network
+                socket.create_connection = no_network
+                socket.getaddrinfo = no_network
+                def unavailable(*args, **kwargs):
+                    raise RuntimeError("semantic backend disabled offline")
+                sys.modules["sentence_transformers"] = types.SimpleNamespace(
+                    SentenceTransformer=unavailable, util=types.SimpleNamespace())
+
+                def probe(coro):
+                    coro.close()
+                    p = sys.modules["__main__"]
+                    assert p.__spec__.name == "src.publisher.run_publisher"
+                    from src.services.publication_store import (
+                        PublicationStore, PublicationDeliveryStateBlocked)
+                    with TemporaryDirectory() as tmp, patch.dict(os.environ, {
+                            "DRY_RUN": "0", "PRODUCTION_STATE_RESTORED": "1"}):
+                        state = Path(tmp) / ".state"
+                        state.mkdir()
+                        db = state / "publication_history.sqlite3"
+                        sqlite3.connect(db).close()
+                        store = PublicationStore(db)
+                        response = Mock(status_code=200, ok=True, text="")
+                        response.json.return_value = {
+                            "ok": True, "result": {"message_id": 707}}
+                        observed = []
+                        def ack(*args, **kwargs):
+                            observed.append(store.delivery_attempts())
+                            return response
+                        with patch.object(p, "TELEGRAM_BOT_TOKEN", "mock-only"), \\
+                                patch.object(p.requests, "post", side_effect=ack) as post:
+                            result = p.send_post_with_visual(
+                                "chat", BytesIO(b"image"), "short", "<b>short</b>")
+                        assert result == 707 and post.call_count == 1
+                        assert len(observed) == 1 and len(observed[0]) == 1, observed
+                        assert observed[0][0]["state"] == "pending"
+                        attempts = store.delivery_attempts()
+                        assert len(attempts) == 1 and attempts[0]["state"] == "confirmed"
+                        assert attempts[0]["primary_message_ids"] == [707]
+                        store.deactivate_publisher_delivery_hooks()
+                        try:
+                            PublicationStore(db)
+                        except PublicationDeliveryStateBlocked:
+                            pass
+                        else:
+                            raise AssertionError("confirmed delivery not quarantined")
+                    print("DELIVERY_MODULE_ENTRYPOINT_PASS", flush=True)
+                asyncio.run = probe
+            except BaseException:
+                os._exit(97)
+        '''), encoding="utf-8")
+        root = Path(__file__).resolve().parents[1]
+        env = dict(os.environ)
+        env.update({
+            "PYTHONPATH": str(boot) + os.pathsep + str(root),
+            "PYTHONNOUSERSITE": "1", "PYTHONOPTIMIZE": "0",
+            "DRY_RUN": "0", "TARGET_CHANNEL": "prod", "PRODUCTION_STATE_RESTORED": "",
+            "TELEGRAM_BOT_TOKEN": "", "TELEGRAM_CHAT_ID": "", "TELEGRAM_DRAFTS_CHAT_ID": "",
+            "GEMINI_API_KEY": "", "GEMINI_VISUAL_QA_API_KEY": "", "GROQ_API_KEY": "",
+            "POLLINATIONS_TOKEN": "", "NO_PROXY": "", "no_proxy": "",
+            "HTTP_PROXY": "http://127.0.0.1:9", "HTTPS_PROXY": "http://127.0.0.1:9",
+            "ALL_PROXY": "http://127.0.0.1:9",
+        })
+        result = subprocess.run(
+            [sys.executable, "-u", "-m", "src.publisher.run_publisher"],
+            cwd=root, env=env, capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("DELIVERY_MODULE_ENTRYPOINT_PASS", result.stdout)
+
+    def _assert_ack_write_failure(self, limit, responses, expected_methods, known_ids):
+        store = self._test_store()
+        # Actual SQLite failure after Telegram ACK, not a transport rejection.
+        with sqlite3.connect(store.db_path) as conn:
+            conn.execute("""
+                CREATE TRIGGER reject_receipt BEFORE UPDATE OF primary_message_ids_json
+                ON delivery_attempts WHEN instr(NEW.primary_message_ids_json, '701') > 0
+                BEGIN SELECT RAISE(ABORT, 'receipt write fault'); END
+            """)
+        with patch.object(publisher, "TG_CAPTION_MAX_UTF16_UNITS", limit), patch.object(
+            publisher, "TG_CAPTION_MAX_BYTES", limit
+        ), patch.object(publisher, "TELEGRAM_BOT_TOKEN", "test-token"), patch.object(
+            publisher.requests, "post", side_effect=responses
+        ) as post:
+            with self.assertRaises(publisher.TelegramDeliveryOutcomeAmbiguous):
+                publisher.send_post_with_visual(
+                    "chat", BytesIO(b"image"), "short", "<b>short</b>"
+                )
+        methods = [call.args[0].rsplit("/", 1)[-1] for call in post.call_args_list]
+        self.assertEqual(methods, expected_methods)
+        attempt = self._attempt(store)
+        self.assertEqual(attempt["state"], "ambiguous")
+        self.assertEqual(attempt["primary_message_ids"], known_ids)
+        self.assertFalse(store.has_url("https://example.org/post"))
+        store.deactivate_publisher_delivery_hooks()
+        with self.assertRaisesRegex(PublicationDeliveryStateBlocked, "unresolved_delivery_quarantine"):
+            PublicationStore(store.db_path)
+
+    def test_caption_ack_write_failure_never_falls_back(self):
+        self._assert_ack_write_failure(100, [
+            _telegram_response(701), _telegram_response(808), _telegram_response(909)
+        ], ["sendPhoto"], [])
+
+    def test_plain_caption_ack_write_failure_never_splits(self):
+        self._assert_ack_write_failure(100, [
+            _telegram_reject("Bad Request: can't parse entities"),
+            _telegram_response(701), _telegram_response(808), _telegram_response(909)
+        ], ["sendPhoto", "sendPhoto"], [])
+
+    def test_split_photo_ack_write_failure_never_sends_text(self):
+        self._assert_ack_write_failure(1, [
+            _telegram_response(701), _telegram_response(909)
+        ], ["sendPhoto"], [])
+
+    def test_split_text_ack_write_failure_never_rolls_back(self):
+        self._assert_ack_write_failure(1, [
+            _telegram_response(808), _telegram_response(701),
+            _telegram_result({"ok": True, "result": True})
+        ], ["sendPhoto", "sendMessage"], [808])
+
+    def test_ack_and_ambiguity_write_failure_leaves_pending_quarantine(self):
+        store = self._test_store()
+        with sqlite3.connect(store.db_path) as conn:
+            conn.execute("""
+                CREATE TRIGGER reject_all_receipt_updates BEFORE UPDATE ON delivery_attempts
+                BEGIN SELECT RAISE(ABORT, 'state write fault'); END
+            """)
+        with patch.object(publisher, "TELEGRAM_BOT_TOKEN", "test-token"), patch.object(
+            publisher, "TG_CAPTION_MAX_UTF16_UNITS", 100
+        ), patch.object(publisher, "TG_CAPTION_MAX_BYTES", 100), patch.object(
+            publisher.requests, "post", return_value=_telegram_response(701)
+        ) as post:
+            with self.assertRaises(publisher.TelegramDeliveryOutcomeAmbiguous):
+                publisher.send_post_with_visual("chat", BytesIO(b"image"), "short", "short")
+        self.assertEqual(post.call_count, 1)
+        self.assertEqual(self._attempt(store)["state"], "pending")
+        store.deactivate_publisher_delivery_hooks()
+        with self.assertRaisesRegex(PublicationDeliveryStateBlocked, "unresolved_delivery_quarantine"):
+            PublicationStore(store.db_path)
+
+    def test_unproven_rollback_ack_keeps_photo_and_quarantine(self):
+        store = self._test_store()
+        with patch.object(publisher, "TG_CAPTION_MAX_UTF16_UNITS", 1), patch.object(
+            publisher, "TG_CAPTION_MAX_BYTES", 1
+        ), patch.object(publisher, "TELEGRAM_BOT_TOKEN", "test-token"), patch.object(
+            publisher.requests, "post", side_effect=[
+                _telegram_response(808), _telegram_reject("text rejected"),
+                _telegram_result({"ok": True, "result": False}),
+            ]
+        ) as post:
+            with self.assertRaises(publisher.TelegramDeliveryOutcomeAmbiguous):
+                publisher.send_post_with_visual("chat", BytesIO(b"image"), "short", "short")
+        self.assertEqual(post.call_count, 3)
+        self.assertEqual(self._attempt(store)["state"], "ambiguous")
+        self.assertEqual(self._attempt(store)["primary_message_ids"], [808])
+        store.deactivate_publisher_delivery_hooks()
+        with self.assertRaisesRegex(PublicationDeliveryStateBlocked, "unresolved_delivery_quarantine"):
+            PublicationStore(store.db_path)
+
+    def test_rollback_ack_write_failure_keeps_quarantine(self):
+        store = self._test_store()
+        with sqlite3.connect(store.db_path) as conn:
+            conn.execute("""
+                CREATE TRIGGER reject_rollback_receipt BEFORE UPDATE OF primary_message_ids_json
+                ON delivery_attempts WHEN NEW.primary_message_ids_json = '[]'
+                BEGIN SELECT RAISE(ABORT, 'rollback write fault'); END
+            """)
+        with patch.object(publisher, "TG_CAPTION_MAX_UTF16_UNITS", 1), patch.object(
+            publisher, "TG_CAPTION_MAX_BYTES", 1
+        ), patch.object(publisher, "TELEGRAM_BOT_TOKEN", "test-token"), patch.object(
+            publisher.requests, "post", side_effect=[
+                _telegram_response(808), _telegram_reject("text rejected"),
+                _telegram_result({"ok": True, "result": True}),
+            ]
+        ) as post:
+            with self.assertRaises(publisher.TelegramDeliveryOutcomeAmbiguous):
+                publisher.send_post_with_visual("chat", BytesIO(b"image"), "short", "short")
+        self.assertEqual(post.call_count, 3)
+        self.assertEqual(self._attempt(store)["state"], "ambiguous")
+        self.assertEqual(self._attempt(store)["primary_message_ids"], [808])
+
+    def test_publication_insert_and_attempt_delete_rollback_together(self):
+        store = self._test_store()
+        with patch.object(publisher, "TELEGRAM_BOT_TOKEN", "test-token"), patch.object(
+            publisher, "TG_CAPTION_MAX_UTF16_UNITS", 100
+        ), patch.object(publisher, "TG_CAPTION_MAX_BYTES", 100), patch.object(
+            publisher.requests, "post", return_value=_telegram_response(808)
+        ) as post:
+            self.assertEqual(publisher.send_post_with_visual(
+                "chat", BytesIO(b"image"), "short", "short"), 808)
+        self.assertEqual(post.call_count, 1)
+        with sqlite3.connect(store.db_path) as conn:
+            conn.execute("""
+                CREATE TRIGGER reject_attempt_delete BEFORE DELETE ON delivery_attempts
+                BEGIN SELECT RAISE(ABORT, 'delete fault'); END
+            """)
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "delete fault"):
+            self._record(store)
+        self.assertFalse(store.has_url("https://example.org/post"))
+        self.assertEqual(self._attempt(store)["state"], "confirmed")
+        self.assertEqual(self._attempt(store)["primary_message_ids"], [808])
+        store.deactivate_publisher_delivery_hooks()
+        with self.assertRaisesRegex(PublicationDeliveryStateBlocked, "unresolved_delivery_quarantine"):
+            PublicationStore(store.db_path)
+
     def test_ambiguous_primary_timeout_persists_cross_run_quarantine(self):
         store = self._test_store()
         with patch.object(publisher, "TELEGRAM_BOT_TOKEN", "test-token"), patch.object(

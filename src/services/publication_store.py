@@ -401,6 +401,11 @@ class PublicationStore:
         global _ACTIVE_DELIVERY_STORE
 
         publisher = sys.modules.get("src.publisher.run_publisher")
+        # The workflow executes the publisher via python -m, as __main__.
+        # Prefer only that exact module spec; never hook an unrelated __main__.
+        main_module = sys.modules.get("__main__")
+        if getattr(getattr(main_module, "__spec__", None), "name", None) == "src.publisher.run_publisher":
+            publisher = main_module
         if publisher is None:
             return
         if not hasattr(publisher, "tg_request") or not hasattr(publisher, "send_post_with_visual"):
@@ -421,14 +426,26 @@ class PublicationStore:
             if store is None or not attempt_key:
                 return payload
 
-            if method in {"sendPhoto", "sendMessage"}:
-                message_id = _payload_message_id(payload)
-                if message_id is not None:
-                    store.add_delivery_message_id(attempt_key, message_id)
-            elif method == "deleteMessage":
-                message_id = data.get("message_id") if isinstance(data, dict) else None
-                if isinstance(message_id, int) and not isinstance(message_id, bool) and message_id > 0:
-                    store.remove_delivery_message_id(attempt_key, message_id)
+            # A remote mutation may already have succeeded. A local receipt
+            # error is not a deterministic rejection and must not enter fallback.
+            ambiguous_type = getattr(publisher, "TelegramDeliveryOutcomeAmbiguous", RuntimeError)
+            try:
+                if method in {"sendPhoto", "sendMessage"}:
+                    message_id = _payload_message_id(payload)
+                    if message_id is not None:
+                        store.add_delivery_message_id(attempt_key, message_id)
+                elif method == "deleteMessage":
+                    if not isinstance(payload, dict) or payload.get("ok") is not True or payload.get("result") is not True:
+                        raise ambiguous_type("telegram_delivery_outcome_ambiguous:rollback_ack_unproven")
+                    message_id = data.get("message_id") if isinstance(data, dict) else None
+                    if isinstance(message_id, int) and not isinstance(message_id, bool) and message_id > 0:
+                        store.remove_delivery_message_id(attempt_key, message_id)
+            except ambiguous_type:
+                raise
+            except Exception as state_error:
+                raise ambiguous_type(
+                    "telegram_delivery_outcome_ambiguous:delivery_state_receipt_failed"
+                ) from state_error
             return payload
 
         def send_post_with_durable_state(chat_id, photo_buffer, plain_post, html_full_post):

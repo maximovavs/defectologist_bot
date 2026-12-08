@@ -760,10 +760,60 @@ class ProductionStatePredecessorTest(unittest.TestCase):
         self.assertEqual(predecessor.run_id, 99)
 
     def test_newer_run_is_never_accepted_as_predecessor(self):
-        predecessor = self._resolve(
-            [{"id": 101, "run_number": 101}, _workflow_run(99, 99)]
-        )
-        self.assertEqual(predecessor.run_id, 99)
+        with self.assertRaisesRegex(continuity.StateContinuityError, "ambiguous_run_metadata:head_branch"):
+            self._resolve([{"id": 101, "run_number": 101}, _workflow_run(99, 99)])
+
+    def test_newer_production_run_blocks_old_snapshot(self):
+        for status in ("completed", "queued", "in_progress"):
+            with self.subTest(status=status), self.assertRaisesRegex(
+                continuity.StateContinuityError, "newer_production_run_observed"
+            ):
+                self._resolve([_workflow_run(101, 101, status=status), _workflow_run(99, 99)])
+
+    def test_newer_run_can_be_skipped_only_with_pre_publisher_proof(self):
+        runs = [_workflow_run(101, 101, conclusion="failure"), _workflow_run(99, 99)]
+        result = self._resolve(runs, jobs_loader=lambda _id: _post_job_payload())
+        self.assertEqual(result.run_id, 99)
+        with self.assertRaisesRegex(continuity.StateContinuityError, "newer_production_run_observed"):
+            self._resolve(runs, jobs_loader=lambda _id: _post_job_payload(publisher_conclusion="failure"))
+
+    def test_newer_test_and_other_branch_do_not_block(self):
+        result = self._resolve([
+            _workflow_run(102, 102, channel="test"),
+            _workflow_run(101, 101, branch="feature"), _workflow_run(99, 99),
+        ])
+        self.assertEqual(result.run_id, 99)
+
+    def test_newer_identity_cannot_alias_a_prior_run(self):
+        with self.assertRaisesRegex(continuity.StateContinuityError, "ambiguous_newer_run_identity"):
+            self._resolve([_workflow_run(99, 101, channel="test"), _workflow_run(99, 99)])
+
+    def test_gap_among_newer_runs_fails_closed(self):
+        with self.assertRaisesRegex(continuity.StateContinuityError, "production_newer_history_gap"):
+            self._resolve([_workflow_run(102, 102, channel="test"), _workflow_run(99, 99)])
+
+    def test_gap_before_selected_snapshot_fails_closed(self):
+        for runs in ([_workflow_run(98, 98)],
+                     [_workflow_run(99, 99, channel="test"), _workflow_run(97, 97)]):
+            with self.subTest(runs=runs), self.assertRaisesRegex(
+                continuity.StateContinuityError, "production_predecessor_history_gap"
+            ):
+                self._resolve(runs)
+
+    def test_contiguous_test_and_other_branch_runs_account_for_numbers(self):
+        result = self._resolve([
+            _workflow_run(99, 99, channel="test"),
+            _workflow_run(98, 98, branch="feature"), _workflow_run(97, 97),
+        ])
+        self.assertEqual(result.run_id, 97)
+
+    def test_same_number_different_identity_fails_closed(self):
+        with self.assertRaisesRegex(continuity.StateContinuityError, "ambiguous_current_run_identity"):
+            self._resolve([_workflow_run(101, 100), _workflow_run(99, 99)])
+
+    def test_fractional_run_number_fails_closed(self):
+        with self.assertRaisesRegex(continuity.StateContinuityError, "ambiguous_run_metadata:run_number"):
+            self._resolve([_workflow_run(99, 99.5)])
 
     def test_missing_predecessor_fails_closed(self):
         with self.assertRaisesRegex(
@@ -956,7 +1006,7 @@ class ProductionStatePredecessorTest(unittest.TestCase):
             head_sha="a1bf73dd1e647d1a2436a7f6896f55edc1a8412f",
         )
         predecessor = self._resolve(
-            [incident, _workflow_run(34354544933, 469)],
+            [_workflow_run(34390642457, 471, channel="test"), incident, _workflow_run(34354544933, 469)],
             current_run_id=34392000000,
             current_run_number=472,
             jobs_loader=lambda _run_id: _post_job_payload(
@@ -1268,9 +1318,9 @@ class ProductionStatePredecessorDiagnosticsTest(unittest.TestCase):
             [request.full_url for request in requests],
             [
                 "https://api.github.com/repos/maximovavs/defectologist_bot/actions/workflows/"
-                "post.yml/runs?branch=main&per_page=100&page=1",
+                "post.yml/runs?per_page=100&page=1",
                 "https://api.github.com/repos/maximovavs/defectologist_bot/actions/workflows/"
-                "post.yml/runs?branch=main&per_page=100&page=2",
+                "post.yml/runs?per_page=100&page=2",
             ],
         )
         self.assertEqual(
@@ -1287,7 +1337,7 @@ class ProductionStatePredecessorDiagnosticsTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(stdout, "")
         self.assertEqual(len(requests), 20)
-        self.assertTrue(requests[-1].full_url.endswith("&per_page=100&page=20"))
+        self.assertTrue(requests[-1].full_url.endswith("?per_page=100&page=20"))
         self.assertIn("production_state_continuity_blocked:github_actions_history_truncated", stderr)
         self.assertEqual(len(self._lines(stderr, "PAGE")), 20)
 
@@ -1316,11 +1366,11 @@ class ProductionStatePredecessorDiagnosticsTest(unittest.TestCase):
 
     def test_missing_recent_history_is_visible_in_page_and_candidate_diagnostics(self):
         # A #514-like recurrence: #513..#344 absent from the history the
-        # runtime received. Resolution selects #343 exactly as before; the
-        # diagnostics now show that the newest prior run seen was #343.
+        # runtime received. A stale but visible cache must not be selected.
         code, stdout, stderr, _requests = self._main([[_RUN_514, _RUN_343, _RUN_342]])
-        self.assertEqual(code, 0)
-        self.assertIn("predecessor_run_id=28023253494\n", stdout)
+        self.assertEqual(code, 1)
+        self.assertEqual(stdout, "")
+        self.assertIn("production_predecessor_history_gap", stderr)
         self.assertEqual(
             self._lines(stderr, "PAGE"),
             ["page=1 count=3 min_run_number=342 max_run_number=514 unparsed_run_number=0"],

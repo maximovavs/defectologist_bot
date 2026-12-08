@@ -64,7 +64,7 @@ from src.services.llm_generator import (
     validate_myth_fact_evidence_for_generation,
     validate_pro_evidence_for_generation,
 )
-from src.services.publication_store import PublicationStore
+from src.services.publication_store import PublicationDeliveryStateBlocked, PublicationStore
 
 # SAFE03 R6-T: reviewed local integration seam. Hard OFF in production.
 # Never enable until the existing delivery hook and reservation share one lifecycle.
@@ -800,12 +800,23 @@ def _production_slots_already_fulfilled(
     state_scope: str,
     target_channel: str,
     dry_run: bool,
+    strict: bool = False,
 ) -> bool:
-    if dry_run or state_scope != "prod" or target_channel != "prod":
+    # The diagnostic Posted:0 caller keeps its historical best-effort behavior.
+    # The mutation-capable path must prove history readable before proceeding.
+    if dry_run or state_scope != "prod":
+        return False
+    if target_channel != "prod":
+        if strict:
+            raise PublicationDeliveryStateBlocked("production_slot_channel_unproven")
         return False
     if db_path.name != "publication_history.sqlite3" or db_path.parent.name != ".state":
+        if strict:
+            raise PublicationDeliveryStateBlocked("production_slot_history_path_unproven")
         return False
     if now.tzinfo is None or now.utcoffset() is None or not db_path.is_file():
+        if strict:
+            raise PublicationDeliveryStateBlocked("production_slot_history_or_clock_unproven")
         return False
 
     required_rubrics = {
@@ -813,7 +824,7 @@ def _production_slots_already_fulfilled(
         for rubric_id in attempted_rubrics
         if (rubric_id or "").strip()
     }
-    if not required_rubrics:
+    if not required_rubrics and not strict:
         return False
 
     placeholders = ", ".join("?" for _ in required_rubrics)
@@ -825,23 +836,64 @@ def _production_slots_already_fulfilled(
         uri = f"{db_path.resolve().as_uri()}?mode=ro"
         with sqlite3.connect(uri, uri=True) as conn:
             conn.execute("PRAGMA query_only = ON")
-            rows = conn.execute(sql, sorted(required_rubrics)).fetchall()
-    except Exception:
+            if strict:
+                if conn.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                    raise PublicationDeliveryStateBlocked("production_slot_history_integrity_failed")
+                # Missing quarantine schema is not an empty quarantine. Check
+                # before PublicationStore could recreate a lost attempts table.
+                conn.execute(
+                    "SELECT attempt_key, state, body_hash, primary_message_ids_json, "
+                    "started_at, updated_at, last_error FROM delivery_attempts LIMIT 0"
+                )
+                # Include unclassified rows; an unknown rubric cannot prove a free slot.
+                rows = conn.execute("SELECT rubric_id, posted_at FROM publications").fetchall()
+            else:
+                rows = conn.execute(sql, sorted(required_rubrics)).fetchall()
+    except PublicationDeliveryStateBlocked:
+        raise
+    except Exception as exc:
+        if strict:
+            raise PublicationDeliveryStateBlocked("production_slot_history_read_failed") from exc
         return False
 
     fulfilled_rubrics: set[str] = set()
     for rubric_id, posted_at in rows:
+        if strict and (not isinstance(rubric_id, str) or not rubric_id.strip()):
+            raise PublicationDeliveryStateBlocked("production_slot_rubric_unproven")
         rubric = (rubric_id or "").strip().lower()
         try:
             posted = datetime.fromisoformat((posted_at or "").strip())
             if posted.tzinfo is None or posted.utcoffset() is None:
+                if strict:
+                    raise PublicationDeliveryStateBlocked("production_slot_timestamp_unproven")
                 continue
-            if posted.astimezone(now.tzinfo).date() == now.date():
+            local_date = posted.astimezone(now.tzinfo).date()
+            if strict and local_date > now.date():
+                raise PublicationDeliveryStateBlocked("production_slot_future_history")
+            if local_date == now.date():
                 fulfilled_rubrics.add(rubric)
-        except (TypeError, ValueError, OverflowError):
+        except (AttributeError, TypeError, ValueError, OverflowError) as exc:
+            if strict:
+                raise PublicationDeliveryStateBlocked("production_slot_timestamp_unproven") from exc
             continue
 
-    return required_rubrics.issubset(fulfilled_rubrics)
+    return bool(required_rubrics) and required_rubrics.issubset(fulfilled_rubrics)
+
+
+def _production_delivery_time(
+    *, run_now: datetime, observed_now: datetime, state_scope: str, before_send: bool
+) -> datetime:
+    if state_scope != "prod":
+        return run_now
+    if any(value.tzinfo is None or value.utcoffset() is None for value in (run_now, observed_now)):
+        raise PublicationDeliveryStateBlocked("production_delivery_clock_unproven")
+    if observed_now.timestamp() < run_now.timestamp():
+        raise PublicationDeliveryStateBlocked("production_delivery_clock_reversed")
+    if before_send and observed_now.date() != run_now.date():
+        raise PublicationDeliveryStateBlocked("production_slot_day_changed_before_send")
+    # After ACK, use the observed local day rather than the run-start day.
+    # If the request straddled midnight, this conservatively occupies the ACK day.
+    return observed_now
 
 
 def _send_posted_zero_alert_if_needed(
@@ -2530,6 +2582,11 @@ async def amain() -> None:
         topic_id: source_ids & registered_source_ids
         for topic_id, source_ids in load_topic_source_ids().items()
     }
+    # Validate before PublicationStore can create/migrate a missing table.
+    _production_slots_already_fulfilled(
+        db_path=db_path, attempted_rubrics=(), now=now, state_scope=state_scope,
+        target_channel=TARGET_CHANNEL, dry_run=DRY_RUN, strict=True,
+    )
     store = PublicationStore(db_path)
     recent_since_iso = _start_recent_window(now).isoformat()
     # Freshness cooldowns: a source may return, but only after the window passes.
@@ -2611,6 +2668,7 @@ async def amain() -> None:
                 state_scope=state_scope,
                 target_channel=TARGET_CHANNEL,
                 dry_run=DRY_RUN,
+                strict=True,
             ):
                 # Recorded as attempted so the existing Posted:0 alert stays
                 # suppressed: a deliberately blocked duplicate is not an incident.
@@ -3534,6 +3592,17 @@ async def amain() -> None:
                         raise RuntimeError("r6t_unwired_delivery_hook_must_stop_before_send")
                     if _R6U_UNIFIED_DELIVERY_PRODUCTION_ENABLED:
                         raise RuntimeError("r6u_shared_lifecycle_not_wired_stop_before_send")
+                    send_now = _production_delivery_time(
+                        run_now=now,
+                        observed_now=get_local_now(tzname) if state_scope == "prod" else now,
+                        state_scope=state_scope, before_send=True,
+                    )
+                    if _production_slots_already_fulfilled(
+                        db_path=db_path, attempted_rubrics=[rubric_id], now=send_now,
+                        state_scope=state_scope, target_channel=TARGET_CHANNEL,
+                        dry_run=DRY_RUN, strict=True,
+                    ):
+                        raise PublicationDeliveryStateBlocked("production_slot_filled_before_send")
                     try:
                         post_message_id = send_post_with_visual(
                             target_chat_id,
@@ -3564,6 +3633,11 @@ async def amain() -> None:
                             break
                         continue
 
+                    recorded_at = _production_delivery_time(
+                        run_now=send_now,
+                        observed_now=get_local_now(tzname) if state_scope == "prod" else send_now,
+                        state_scope=state_scope, before_send=False,
+                    )
                     _log_publication_receipt(
                         state_scope=state_scope,
                         rubric_id=rubric_id,
@@ -3585,7 +3659,7 @@ async def amain() -> None:
                         body_text=plain,
                         evidence_hash=evidence_hash,
                         evidence_text=evidence,
-                        posted_at=now.isoformat(),
+                        posted_at=recorded_at.isoformat(),
                         audience=aud,
                         rubric_id=rubric_id,
                         rubric_title=rubric_title,

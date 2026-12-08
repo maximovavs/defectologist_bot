@@ -163,7 +163,7 @@ PROVEN_PRE_MUTATION_INCIDENT = ProvenPreMutationIncident(
 
 
 def _positive_int(value: object, field: str) -> int:
-    if isinstance(value, bool):
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
         raise StateContinuityError(f"ambiguous_run_metadata:{field}")
     try:
         parsed = int(value)
@@ -194,27 +194,52 @@ def _ordered_prior_runs(
     *,
     current_run_number: int,
     current_run_id: int,
+    ref_name: str,
+    jobs_loader: Callable[[int], Mapping[str, object]],
 ) -> List[Tuple[int, int, Mapping[str, object]]]:
     """Return minimally parsed prior runs in newest-to-oldest order.
 
-    Only run identity/order metadata is read here. All other metadata is deferred
-    until the run is actually reached while walking toward the canonical
-    predecessor. This prevents irrelevant ancient legacy metadata below an
-    already-proven predecessor from blocking the current run.
+    Prior-run lineage validation is deferred until the predecessor walk.
+    A newer production registration can already have executed: refuse to
+    restore an older snapshot, rather than guess its execution order.
     """
 
     ordered: List[Tuple[int, int, Mapping[str, object]]] = []
+    newer: Dict[int, int] = {}
     for raw in runs:
         if not isinstance(raw, Mapping):
             raise StateContinuityError("ambiguous_run_metadata:run_object")
         run_id = _positive_int(raw.get("id"), "id")
         run_number = _positive_int(raw.get("run_number"), "run_number")
         if run_id == current_run_id:
+            if run_number != current_run_number:
+                raise StateContinuityError("ambiguous_current_run_identity")
             continue
-        if run_number >= current_run_number:
+        if run_number == current_run_number:
+            raise StateContinuityError("ambiguous_current_run_identity")
+        if run_number > current_run_number:
+            if run_number in newer or run_id in newer.values():
+                raise StateContinuityError("ambiguous_newer_run_identity")
+            newer[run_number] = run_id
+            if _required_text(raw, "head_branch") == ref_name:
+                if _lineage_from_title(_required_text(raw, "display_title")) == "prod":
+                    # If the newer run stopped before Publisher, it cannot own
+                    # a newer publication state. All other outcomes are unsafe.
+                    if (raw.get("status") == "completed" and
+                            raw.get("conclusion") in PRE_PUBLISHER_SKIPPABLE):
+                        _validate_ordered_prod_run(
+                            raw, ref_name=ref_name, run_id=run_id, run_number=run_number,
+                        )
+                        if _post_job_proves_publisher_not_executed(jobs_loader(run_id), run_id):
+                            continue
+                    raise StateContinuityError(f"newer_production_run_observed:run_id={run_id}")
             continue
         ordered.append((run_number, run_id, raw))
 
+    if set(newer.values()).intersection(item[1] for item in ordered):
+        raise StateContinuityError("ambiguous_newer_run_identity")
+    if newer and len(newer) != max(newer) - current_run_number:
+        raise StateContinuityError("production_newer_history_gap")
     ordered.sort(key=lambda item: item[0], reverse=True)
     return ordered
 
@@ -422,6 +447,8 @@ def resolve_predecessor(
         runs,
         current_run_number=current_run_number,
         current_run_id=current_run_id,
+        ref_name=ref_name,
+        jobs_loader=jobs_loader,
     )
     _emit_candidate_summary(runs, ordered)
     if not ordered:
@@ -480,6 +507,13 @@ def resolve_predecessor(
                 )
                 continue
 
+        # A visible exact cache is not proof that intervening runs were absent.
+        # Every workflow run number since this candidate must be accounted for.
+        window = ordered[:index]
+        if len(window) != current_run_number - run_number:
+            raise StateContinuityError("production_predecessor_history_gap")
+        if len({item[1] for item in window}) != len(window):
+            raise StateContinuityError("ambiguous_production_predecessor_identity")
         _emit_diagnostic("SELECTED", run_id=run_id, run_number=run_number, conclusion=conclusion)
         return Predecessor(run_id=run_id, run_number=run_number)
 
@@ -518,12 +552,13 @@ class GitHubActionsClient:
 
     def list_workflow_runs(self, ref_name: str, max_pages: int = 20) -> List[Mapping[str, object]]:
         runs: List[Mapping[str, object]] = []
-        encoded_branch = urllib.parse.quote(ref_name, safe="")
+        # Run numbers are workflow-wide; branch filtering hides intervening
+        # identities. The resolver still excludes non-current-branch candidates.
         encoded_workflow = urllib.parse.quote(WORKFLOW_FILE, safe="")
         for page in range(1, max_pages + 1):
             payload = self._get_json(
                 f"/repos/{self.repository}/actions/workflows/{encoded_workflow}/runs"
-                f"?branch={encoded_branch}&per_page=100&page={page}"
+                f"?per_page=100&page={page}"
             )
             page_runs = payload.get("workflow_runs")
             if not isinstance(page_runs, list):

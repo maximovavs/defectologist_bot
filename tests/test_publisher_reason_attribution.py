@@ -698,6 +698,108 @@ class PublisherDuplicateDaySlotGuardTest(unittest.TestCase):
         )
         self.assertTrue(self._blocked("bilingual_corner"))
 
+    def _strict_slot(self, rubric="bilingual_corner", **overrides):
+        kwargs = dict(db_path=self.db_path, attempted_rubrics=[rubric], now=self.NOW,
+                      state_scope="prod", target_channel="prod", dry_run=False, strict=True)
+        kwargs.update(overrides)
+        return publisher._production_slots_already_fulfilled(**kwargs)
+
+    def test_strict_missing_or_corrupt_history_stops_without_creating_db(self):
+        with self.assertRaises(publisher.PublicationDeliveryStateBlocked):
+            self._strict_slot()
+        self.assertFalse(self.db_path.exists())
+        self.db_path.write_bytes(b"not a sqlite database")
+        before = self.db_path.read_bytes()
+        with self.assertRaises(publisher.PublicationDeliveryStateBlocked):
+            self._strict_slot()
+        self.assertEqual(self.db_path.read_bytes(), before)
+
+    def test_strict_missing_table_preflight_does_not_initialize_history(self):
+        sqlite3.connect(self.db_path).close()
+        with self.assertRaises(publisher.PublicationDeliveryStateBlocked):
+            self._strict_slot(attempted_rubrics=())
+        with sqlite3.connect(self.db_path) as conn:
+            self.assertEqual(conn.execute("SELECT name FROM sqlite_master").fetchall(), [])
+
+    def _create_strict_history(self, rows=()):
+        self._create_history(rows)
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("""CREATE TABLE delivery_attempts (
+                attempt_key TEXT PRIMARY KEY, state TEXT NOT NULL, body_hash TEXT NOT NULL,
+                primary_message_ids_json TEXT NOT NULL, started_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL, last_error TEXT NOT NULL
+            )""")
+
+    def test_strict_missing_delivery_table_is_not_empty_quarantine(self):
+        self._create_history()
+        with self.assertRaises(publisher.PublicationDeliveryStateBlocked):
+            self._strict_slot(attempted_rubrics=())
+        with sqlite3.connect(self.db_path) as conn:
+            self.assertIsNone(conn.execute(
+                "SELECT name FROM sqlite_master WHERE name='delivery_attempts'"
+            ).fetchone())
+
+    def test_strict_read_error_blocks(self):
+        self._create_strict_history()
+        with patch.object(publisher.sqlite3, "connect", side_effect=sqlite3.OperationalError("denied")):
+            with self.assertRaises(publisher.PublicationDeliveryStateBlocked):
+                self._strict_slot()
+
+    def test_strict_ambiguous_rows_block_even_when_other_rubric_or_blank(self):
+        for rubric, timestamp in (("bilingual_corner", "2026-09-03T00:11:00"),
+                                  ("question_week", "not-a-timestamp"),
+                                  ("", "2026-09-03T00:11:00+03:00"),
+                                  ("question_week", "2026-09-04T00:11:00+03:00")):
+            with self.subTest(rubric=rubric, timestamp=timestamp):
+                self.db_path.unlink(missing_ok=True)
+                self._create_strict_history([self._row(rubric, posted_at=timestamp)])
+                with self.assertRaises(publisher.PublicationDeliveryStateBlocked):
+                    self._strict_slot()
+
+    def test_strict_valid_history_preserves_same_day_rubric_scope(self):
+        self._create_strict_history([
+            self._row("bilingual_corner", posted_at="2026-09-03T00:11:00+03:00", suffix="bilingual"),
+            self._row("myth_fact", posted_at="2026-09-02T18:29:00+03:00", suffix="myth"),
+        ])
+        before = self.db_path.read_bytes()
+        self.assertTrue(self._strict_slot())
+        self.assertFalse(self._strict_slot("myth_fact"))
+        self.assertFalse(self._strict_slot(attempted_rubrics=()))
+        self.assertEqual(self.db_path.read_bytes(), before)
+
+    def test_strict_clock_and_channel_must_be_proven(self):
+        self._create_strict_history()
+        for overrides in ({"now": self.NOW.replace(tzinfo=None)}, {"target_channel": ""}):
+            with self.subTest(overrides=overrides), self.assertRaises(publisher.PublicationDeliveryStateBlocked):
+                self._strict_slot(**overrides)
+        self.assertFalse(self._strict_slot(state_scope="test"))
+        self.assertFalse(self._strict_slot(dry_run=True))
+
+    def test_delivery_clock_midnight_and_ack_day(self):
+        from zoneinfo import ZoneInfo
+        zone = ZoneInfo("Asia/Nicosia")
+        before = datetime(2026, 9, 2, 23, 59, 59, tzinfo=zone)
+        after = datetime(2026, 9, 3, 0, 0, 1, tzinfo=zone)
+        clock = publisher._production_delivery_time
+        with self.assertRaisesRegex(publisher.PublicationDeliveryStateBlocked, "day_changed_before_send"):
+            clock(run_now=before, observed_now=after, state_scope="prod", before_send=True)
+        self.assertEqual(clock(run_now=before, observed_now=before, state_scope="prod", before_send=True), before)
+        ack = clock(run_now=before, observed_now=after, state_scope="prod", before_send=False)
+        self.assertEqual(ack.date(), after.date())
+        self._create_strict_history([self._row("bilingual_corner", posted_at=ack.isoformat())])
+        self.assertTrue(self._strict_slot(now=after))
+        with self.assertRaisesRegex(publisher.PublicationDeliveryStateBlocked, "clock_reversed"):
+            clock(run_now=after, observed_now=before, state_scope="prod", before_send=False)
+        self.assertEqual(clock(run_now=before, observed_now=after, state_scope="test", before_send=False), before)
+
+    def test_strict_slot_and_ack_clock_are_wired_outside_send_fallback(self):
+        source = inspect.getsource(publisher.amain)
+        self.assertLess(source.index("attempted_rubrics=(), now=now"), source.index("store = PublicationStore(db_path)"))
+        self.assertLess(source.index("send_now = _production_delivery_time("), source.index("post_message_id = send_post_with_visual("))
+        self.assertLess(source.index("production_slot_filled_before_send"), source.index("post_message_id = send_post_with_visual("))
+        self.assertLess(source.index("recorded_at = _production_delivery_time("), source.index("store.record_publication("))
+        self.assertIn("posted_at=recorded_at.isoformat()", source)
+
     def test_blocked_slot_does_not_raise_a_posted_zero_incident_alert(self) -> None:
         self._incident_day_history()
         output = io.StringIO()

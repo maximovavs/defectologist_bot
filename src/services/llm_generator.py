@@ -3152,10 +3152,117 @@ def _parent_diagnostic_role_violation(segment: str) -> bool:
     )
 
 
+# Hearing status is not a diagnosis a parent can derive from a game or a
+# behavioral response. Keep this check parent-only: the professional validator
+# has a separate contract and the generic diagnostic-role exemptions are broad.
+_PARENT_HEARING_BEHAVIOR_RE = re.compile(
+    _PRO_HEARING_REACTION_RE.pattern + r"|\b(?:игр\w*|упражнен\w*|задани\w*|"
+    r"молч\w*|слуша\w*|показал\w*|показыва\w*|указыва\w*|хлоп\w*|вздрагива\w*)\b"
+)
+_PARENT_HEARING_RESULT_RE = re.compile(
+    rf"\b(?:(?P<loss>(?:страда(?:ет|ют)\s+)?"
+    rf"(?:(?:двусторонн\w*|односторонн\w*|выраженн\w*)\s+){{0,2}}{_PRO_HEARING_LOSS})|"
+    rf"{_PRO_HEARING_CARE_AVOIDANCE}|"
+    r"слух\s+(?:(?:у\s+(?:него|нее|ребенка|малыша)|ребенка)\s+)?"
+    r"(?:в\s+(?:норме|порядке)|нормальн\w*|хорош\w*|плох\w*|(?:полностью\s+)?сохранен\w*|нарушен\w*|снижен\w*|не\s+нарушен\w*)|"
+    r"со\s+слухом\s+(?:у\s+(?:него|нее|ребенка|малыша)\s+)?"
+    r"(?:все\s+)?(?:в\s+порядке|хорошо|(?:проблем|нарушений)\s+нет)|"
+    r"слухов\w*\s+(?:функци\w*\s+сохран\w*|восприяти\w*\s+в\s+норме)|"
+    r"(?:нормальн\w*|хорош\w*|плох\w*|сохранн\w*)\s+слух\w*|"
+    r"(?:хорошо|нормально|плохо)\s+слыш\w*|слыш\w*\s+(?:хорошо|нормально|плохо)|"
+    r"глух(?:а|и|ой|ая|ие)?|(?:не\s+)?слыш(?:ит|ат)(?=\s*(?:$|[,.!?;:–—])))\b"
+)
+_PARENT_HEARING_LINK_RE = re.compile(
+    _PRO_HEARING_CONCLUSION_RE.pattern + r"|\b(?:подтверд\w*|исключа\w*|"
+    r"можно\s+(?:судить|установить)|сдела\w*\s+вывод|выявля\w*|диагностир\w*|"
+    r"таким\s+образом|стало\s+быть|вывод(?=\s*:))\b"
+)
+# Only an assertion immediately attached to this result is relevant. In
+# particular, "стоит обратиться ... чтобы исключить" is not a diagnosis.
+_PARENT_HEARING_RESULT_PREFIX_RE = re.compile(
+    r"\s*(?:(?:это|у\s+(?:него|нее|них|ребенка|малыша|детей)|он|она|ребенок|малыш|"
+    r"есть|имеется|нет|не\s+может\s+быть|не|точно|явно|однозначно|действительно|определенно|"
+    r"уже|выявлено|наблюдается|исключено|подтверждено|о\s+наличии|об\s+отсутствии)\s+){0,8}"
+)
+_PARENT_HEARING_NONASSERTIVE_LINK_RE = re.compile(
+    r"\b(?:не\s+(?:(?:явля\w*|служ\w*)\s+)?|(?:нельзя|невозможно)\s*|(?:может|могут)\s+(?:быть\s+)?)$"
+)
+
+
+def _parent_hearing_diagnostic_inference(segment: str, previous_behavior: bool) -> bool:
+    normalized = segment.lower().replace("ё", "е")
+    normalized = re.sub(r"^\s*(?:но|однако|зато)\s+", "", normalized)
+    for clause in re.split(r",?\s+\b(?:но|однако|зато)\s+|,\s+а\s+", normalized):
+        behavior = bool(_PARENT_HEARING_BEHAVIOR_RE.search(clause))
+        for result in _PARENT_HEARING_RESULT_RE.finditer(clause):
+            before, after = clause[:result.start()], clause[result.end():]
+            # A bare condition name may introduce general information, not an
+            # assertion about the child (e.g. "снижение слуха может влиять ...").
+            if result["loss"] and not re.match(
+                r"^\s*(?:$|[,.!?;:–—]|(?:(?:точно|явно|однозначно)\s+)?(?:есть|нет|исключен\w*|отсутств\w*|"
+                r"подтвержден\w*|не\s+может\s+быть|у\s+(?:него|нее|ребенка|малыша)|поскольку|потому\s+что|"
+                r"так\s+как|ведь|если)\b)", after
+            ):
+                continue
+            link = None
+            for match in reversed(list(_PARENT_HEARING_LINK_RE.finditer(before))):
+                tail = before[match.end():].lstrip(" \t,:–—")
+                tail = re.sub(r"^(?:том,?\s+)?что\b\s*", "", tail, count=1)
+                if _PARENT_HEARING_RESULT_PREFIX_RE.fullmatch(tail):
+                    link = match
+                    break
+            if link is not None:
+                basis = before[:link.start()]
+                # A denial, uncertainty or prior clinical attribution applies
+                # to this link, never to the entire sentence.
+                if (_PARENT_HEARING_NONASSERTIVE_LINK_RE.search(basis)
+                        or re.search(r",\s*(?:аудиолог|сурдолог|врач)\w*\s+(?:ранее|уже)\s*$", basis)):
+                    continue
+                if _PARENT_HEARING_BEHAVIOR_RE.search(basis) or (
+                    previous_behavior and re.fullmatch(
+                        r"\s*(?:и\s+)?(?:это\s+)?(?:(?:точно|явно|однозначно)\s+)?", basis
+                    )
+                ):
+                    return True
+                continue
+            # A result attributed to an actual clinical assessment is not a
+            # behavioral inference merely because an observation precedes it.
+            if re.match(
+                r"^(?:\s+по\s+(?:заключению|результатам\s+обследования\s+у)\s+"
+                r"(?:аудиолога|сурдолога|врача)\b|"
+                r"(?:\s+по\s+(?:данным|результатам)\s+аудиометрии\b|"
+                r",\s*(?:диагностированн\w*|подтвержденн\w*)\s+(?:аудиологом|сурдологом|врачом)\b)"
+                r"\s*[.!?;]?\s*$)",
+                after,
+            ):
+                continue
+            # Direct juxtaposition: "не отвечает — у него нарушение слуха".
+            for separator in re.finditer(r"[,:–—]", before):
+                if (_PARENT_HEARING_BEHAVIOR_RE.search(before[:separator.start()])
+                        and _PARENT_HEARING_RESULT_PREFIX_RE.fullmatch(before[separator.end():])):
+                    return True
+            if _PARENT_HEARING_RESULT_PREFIX_RE.fullmatch(before):
+                if previous_behavior and re.match(r"^\s*(?:$|[.!?;])", after):
+                    return True
+                if (re.match(r"^\s*(?:[,–—:]\s*)?(?:потому\s+что|поскольку|так\s+как|ведь|если)\b", after)
+                        and _PARENT_HEARING_BEHAVIOR_RE.search(after)):
+                    return True
+            if re.fullmatch(r"\s*по\s+(?:реакци|ответ|отклик|произнош|повтор)\w*\s+", before):
+                return True
+        previous_behavior = behavior or (
+            previous_behavior and bool(re.match(r"\s*(?:и\s+)?это\b", clause))
+        )
+    return False
+
+
 def _validate_parent_diagnostic_role_output(text: str) -> Tuple[bool, str]:
+    previous_behavior = False
     for segment in _parent_diagnostic_segments(text):
+        if _parent_hearing_diagnostic_inference(segment, previous_behavior):
+            return False, "parent_false_hearing_inference"
         if _parent_diagnostic_role_violation(segment):
             return False, "parent_diagnostic_role_violation"
+        previous_behavior = bool(_PARENT_HEARING_BEHAVIOR_RE.search(segment.lower().replace("ё", "е")))
     return True, "ok"
 
 

@@ -2811,6 +2811,7 @@ def _build_object_visual_fallback(
             title=safe_title,
             day_key=day_key,
             fallback_title=fallback_title,
+            rubric_id=rubric_id,
         )
         return fallback, {
             **base_meta,
@@ -3004,7 +3005,9 @@ def _build_object_visual_fallback(
         f"last_reason={_short_log_message(last_reason)}",
         flush=True,
     )
-    fallback = build_fallback_cover_buffer(title=safe_title, day_key=day_key, fallback_title=fallback_title)
+    fallback = build_fallback_cover_buffer(
+        title=safe_title, day_key=day_key, fallback_title=fallback_title, rubric_id=rubric_id,
+    )
     return fallback, {
         **base_meta,
         "mode": "text_fallback",

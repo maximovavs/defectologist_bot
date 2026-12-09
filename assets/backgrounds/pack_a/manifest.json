@@ -1,0 +1,164 @@
+{
+  "schema_version": 1,
+  "pack_id": "pack_a",
+  "count": 7,
+  "purpose": "New weekly fallback backgrounds, no text; retain existing seven legacy backgrounds separately.",
+  "target_size": [
+    1280,
+    720
+  ],
+  "source": "User-supplied March 26 2026 backgrounds, geometric adaptation only; no new generation.",
+  "qa": "Visual sample previews use DejaVu Sans Bold and approximate current safe zone (72% width, 42% height). Canonical repo renderer acceptance pending.",
+  "assets": [
+    {
+      "file": "Monday.jpg",
+      "day_key": "MO",
+      "rubric_id": "tip_of_day",
+      "rubric_title_ru": "Совет логопеда",
+      "size": [
+        1280,
+        720
+      ],
+      "mode": "RGB",
+      "sha256": "7f67085676d9ac5ed1cae3c4d3bcb87d23892bb5ca5dce9a2d01d074c0c67cab",
+      "source_filename": "photo_2026-03-26_14-45-44.jpg",
+      "source_sha256": "9cabe1173b027432e008d3a9e8a417ea4b06371f0fccf484a7d2a32c73ddf721",
+      "source_size": [
+        1280,
+        698
+      ],
+      "adaptation": "full_frame_resample",
+      "central_expansion_band": null,
+      "notes": ""
+    },
+    {
+      "file": "Tuesday.jpg",
+      "day_key": "TU",
+      "rubric_id": "play_and_speak",
+      "rubric_title_ru": "Играем и говорим",
+      "size": [
+        1280,
+        720
+      ],
+      "mode": "RGB",
+      "sha256": "726432b88e7de254e438233040f80b30ae59c15f282d4fe446823b218d99043a",
+      "source_filename": "photo_2026-03-26_14-49-29 (2).jpg",
+      "source_sha256": "6268f10686494a28515850d88ce87bece61e37856010198bbfc9cbe159e2fd05",
+      "source_size": [
+        1280,
+        698
+      ],
+      "adaptation": "full_frame_resample",
+      "central_expansion_band": null,
+      "notes": ""
+    },
+    {
+      "file": "Wednesday.jpg",
+      "day_key": "WE",
+      "rubric_id": "myth_fact",
+      "rubric_title_ru": "Миф / Факт",
+      "size": [
+        1280,
+        720
+      ],
+      "mode": "RGB",
+      "sha256": "c959a979b77ab2f6d4a772ac55c3515ab0ffd0aaf99a0a0d3af45dce2cf53d5e",
+      "source_filename": "photo_2026-03-26_14-51-56 (2).jpg",
+      "source_sha256": "29eaded028c95b8781849cc09896eea3de0153b31aac1fc617ad6fda0882fceb",
+      "source_size": [
+        1280,
+        698
+      ],
+      "adaptation": "full_frame_resample",
+      "central_expansion_band": null,
+      "notes": ""
+    },
+    {
+      "file": "Thursday.jpg",
+      "day_key": "TH",
+      "rubric_id": "bilingual_corner",
+      "rubric_title_ru": "Речь в разных ситуациях",
+      "size": [
+        1280,
+        720
+      ],
+      "mode": "RGB",
+      "sha256": "b6860927dd0efefa971e9a683c6ff04d9c42c75241694c377993f50326833742",
+      "source_filename": "photo_2026-03-26_14-54-55.jpg",
+      "source_sha256": "478fe56eb4f060a2edf160170d40776d095c0330f4b12135f0f8ad7a46381f5a",
+      "source_size": [
+        1280,
+        698
+      ],
+      "adaptation": "full_frame_resample",
+      "central_expansion_band": null,
+      "notes": ""
+    },
+    {
+      "file": "Friday.jpg",
+      "day_key": "FR",
+      "rubric_id": "question_week",
+      "rubric_title_ru": "Вопрос недели",
+      "size": [
+        1280,
+        720
+      ],
+      "mode": "RGB",
+      "sha256": "b33fd20ed761861cae4423341afbff0f769d8b4bb29fbfa658646b64fed85941",
+      "source_filename": "photo_2026-03-26_15-06-22.jpg",
+      "source_sha256": "5499e36ca44c88c36983a4d191d9066d2acfb9502548bd5dcc410c219f591d5e",
+      "source_size": [
+        1168,
+        784
+      ],
+      "adaptation": "height_preserving_central_band_expansion",
+      "central_expansion_band": [
+        0.33,
+        0.67
+      ],
+      "notes": ""
+    },
+    {
+      "file": "Saturday.jpg",
+      "day_key": "SA",
+      "rubric_id": "method_piggybank",
+      "rubric_title_ru": "Методическая копилка",
+      "size": [
+        1280,
+        720
+      ],
+      "mode": "RGB",
+      "sha256": "01324f6d9e9304a08d3ba51937a5ddbaa656cca85458c48ad63aab6199ebb71d",
+      "source_filename": "photo_2026-03-26_15-01-43 (2).jpg",
+      "source_sha256": "a2827f15b5ae4aa93d9dfdeaacc03c86c5ba21c4335e41b161191641ddce55f7",
+      "source_size": [
+        1280,
+        698
+      ],
+      "adaptation": "full_frame_resample",
+      "central_expansion_band": null,
+      "notes": ""
+    },
+    {
+      "file": "Sunday.jpg",
+      "day_key": "SU",
+      "rubric_id": "age_norms",
+      "rubric_title_ru": "Возрастная норма",
+      "size": [
+        1280,
+        720
+      ],
+      "mode": "RGB",
+      "sha256": "dcbab1c11f333397d72cf318f85dcc2102d7e1b5054a72eded7cddb9666329fb",
+      "source_filename": "photo_2026-03-26_15-03-18.jpg",
+      "source_sha256": "81772f9d191003b12d5ae199fb6a7fa57be9ab1df8282b2e560186b7594c5747",
+      "source_size": [
+        1280,
+        714
+      ],
+      "adaptation": "full_frame_resample",
+      "central_expansion_band": null,
+      "notes": ""
+    }
+  ]
+}

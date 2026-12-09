@@ -3,10 +3,13 @@ from __future__ import annotations
 from io import BytesIO
 import colorsys
 import hashlib
+import json
 import re
 import textwrap
+from datetime import date, datetime
 from pathlib import Path
 from typing import Iterable, List, Optional, Tuple
+from zoneinfo import ZoneInfo
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageStat
 
@@ -40,6 +43,20 @@ DAY_KEY_TO_NAME = {
     "SA": "Saturday",
     "SU": "Sunday",
 }
+
+# Derived from the two supplied pack manifests; an explicit rubric wins over
+# the weekday for manual/off-schedule publications.
+RUBRIC_DAY_KEYS = {
+    "tip_of_day": "MO",
+    "play_and_speak": "TU",
+    "myth_fact": "WE",
+    "bilingual_corner": "TH",
+    "question_week": "FR",
+    "method_piggybank": "SA",
+    "age_norms": "SU",
+}
+FALLBACK_ROTATION_START = date(2026, 12, 7)
+FALLBACK_PACKS = ("pack_a", "pack_b", "legacy")
 
 DAY_BACKGROUND_CANDIDATES = {
     "MO": [
@@ -291,10 +308,71 @@ def _fit_title_lines(
         lines = visible_lines
     return font, "\n".join(lines), max(8, int(34 * 0.2))
 
-def _open_background(day_key: str) -> Image.Image:
-    bg_path = _resolve_background_path(day_key)
+def _fallback_pack_for_week(now: Optional[datetime] = None) -> str:
+    timezone = ZoneInfo("Asia/Nicosia")
+    if now is None:
+        now = datetime.now(timezone)
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("fallback rotation requires an aware timestamp")
+    days = (now.astimezone(timezone).date() - FALLBACK_ROTATION_START).days
+    if days < 0:
+        return "legacy"
+    return FALLBACK_PACKS[(days // 7) % len(FALLBACK_PACKS)]
+
+
+def _open_pack_background(pack: str, day_key: str) -> Image.Image:
+    pack_dir = BACKGROUNDS_DIR / pack
+    filename = DAY_KEY_TO_NAME[day_key] + ".jpg"
+    manifest = json.loads((pack_dir / "manifest.json").read_text(encoding="utf-8"))
+    if manifest["schema_version"] != 1 or manifest["pack_id"] != pack:
+        raise ValueError("fallback pack manifest identity mismatch")
+    matches = [entry for entry in manifest["assets"] if entry["day_key"] == day_key]
+    if len(matches) != 1 or matches[0]["file"] != filename:
+        raise ValueError("fallback pack manifest day mismatch")
+    entry = matches[0]
+    if RUBRIC_DAY_KEYS.get(entry["rubric_id"]) != day_key:
+        raise ValueError("fallback pack manifest rubric mismatch")
+    raw = (pack_dir / filename).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != entry["sha256"]:
+        raise ValueError("fallback pack asset checksum mismatch")
+    with Image.open(BytesIO(raw)) as img:
+        if img.format != "JPEG" or img.size != TARGET_SIZE or img.mode != "RGB":
+            raise ValueError("fallback pack image contract mismatch")
+        img.load()
+        image = img.copy()
+        if pack == "pack_a" and day_key == "SA":
+            # QA: the upper-left cup reaches into the default 42% title box.
+            image.info["_fallback_cover_layout"] = "pack_a_saturday"
+        return image
+
+
+def _open_background(day_key: str, *, rubric_id: str = "") -> Image.Image:
+    key = RUBRIC_DAY_KEYS.get((rubric_id or "").strip().lower())
+    if key is None:
+        key = (day_key or "MO").strip().upper()
+        if key not in DAY_KEY_TO_NAME:
+            key = "MO"
+    try:
+        pack = _fallback_pack_for_week()
+        if pack != "legacy":
+            return _open_pack_background(pack, key)
+    except Exception:
+        # Only the optional new asset selection/decode may fall back. Keep the
+        # existing legacy renderer and its error behavior unchanged.
+        pass
+    bg_path = _resolve_background_path(key)
     img = Image.open(bg_path).convert("RGB")
-    return ImageOps.fit(img, TARGET_SIZE, method=Image.Resampling.LANCZOS)
+    image = ImageOps.fit(img, TARGET_SIZE, method=Image.Resampling.LANCZOS)
+    if key == "MO":
+        image.info["_fallback_cover_layout"] = "legacy_monday"
+    return image
+
+
+def _fallback_title_box(image: Image.Image) -> Tuple[int, int]:
+    # Keep text clear of the Pack A Saturday cup and the Legacy Monday owl.
+    if image.info.get("_fallback_cover_layout") in ("pack_a_saturday", "legacy_monday"):
+        return int(TARGET_SIZE[0] * 0.64), int(TARGET_SIZE[1] * 0.28)
+    return int(TARGET_SIZE[0] * 0.72), int(TARGET_SIZE[1] * 0.42)
 
 
 def _attach_file_metadata(buffer: BytesIO, filename: str = "cover.png", mime_type: str = "image/png") -> BytesIO:
@@ -381,13 +459,14 @@ def build_fallback_cover_buffer(
     max_lines: int = MAX_TITLE_LINES,
     text_color: str = TITLE_COLOR,
     fallback_title: str = "Логопедия и дефектология",
+    *,
+    rubric_id: str = "",
 ) -> BytesIO:
-    image = _open_background(day_key)
+    image = _open_background(day_key, rubric_id=rubric_id)
     draw = ImageDraw.Draw(image)
     title = sanitize_cover_title(title, fallback=fallback_title)
 
-    safe_width = int(TARGET_SIZE[0] * 0.72)
-    safe_height = int(TARGET_SIZE[1] * 0.42)
+    safe_width, safe_height = _fallback_title_box(image)
 
     font, multiline_text, spacing = _fit_title_lines(
         draw=draw,

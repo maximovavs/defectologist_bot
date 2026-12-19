@@ -31,6 +31,8 @@ from src.services.reader_question_inbox import (
 ROOT = Path(__file__).resolve().parents[1]
 CHAT = -1001234567890  # Synthetic fixture, NOT the real logo-test chat ID.
 FIRST_QUESTION = "Как научить ребёнка проговаривать окончания слов?"
+# Unambiguously grammatical: the selection tests need a question that is routed.
+GRAMMAR_QUESTION = "Как научить ребёнка правильным окончаниям множественного числа?"
 QUESTION_WEEK_TOPICS = (
     "early_communication", "vocabulary_phrase", "speech_sounds", "phonemic_awareness", "grammar",
     "narrative_speech", "preliteracy", "hearing_and_speech", "bilingualism", "everyday_communication",
@@ -275,19 +277,30 @@ class SelectionTests(unittest.TestCase):
         self.assertFalse(self.prod_db.exists())
 
     def test_topicless_oldest_question_does_not_block_answerable_one(self):
-        self.fill(forwarded(1, "Почему ребенок не договаривает слова?", date=100), forwarded(2, date=200))
+        self.fill(forwarded(1, "Почему ребенок не договаривает слова?", date=100),
+                  forwarded(2, GRAMMAR_QUESTION, date=200))
         chosen = choose_reader_question(self.with_topics(), EVIDENCE)
-        self.assertEqual(chosen.text, FIRST_QUESTION)
+        self.assertEqual(chosen.text, GRAMMAR_QUESTION)
 
     def test_question_unsupported_by_this_evidence_does_not_block_next(self):
-        self.fill(forwarded(1, "Как помочь двуязычному ребенку не путать языки?", date=100), forwarded(2, date=200))
+        self.fill(forwarded(1, "Как помочь двуязычному ребенку не путать языки?", date=100),
+                  forwarded(2, GRAMMAR_QUESTION, date=200))
         items = self.with_topics()
         self.assertEqual(items[0][1], {"bilingualism"})
-        self.assertEqual(choose_reader_question(items, EVIDENCE).text, FIRST_QUESTION)
+        self.assertEqual(choose_reader_question(items, EVIDENCE).text, GRAMMAR_QUESTION)
 
     def test_oldest_answerable_question_wins(self):
-        self.fill(forwarded(2, "Как учить ребенка окончаниям множественного числа?", date=200), forwarded(1, date=100))
-        self.assertEqual(choose_reader_question(self.with_topics(), EVIDENCE).text, FIRST_QUESTION)
+        self.fill(forwarded(2, "Как учить ребенка окончаниям множественного числа?", date=200),
+                  forwarded(1, GRAMMAR_QUESTION, date=100))
+        self.assertEqual(choose_reader_question(self.with_topics(), EVIDENCE).text, GRAMMAR_QUESTION)
+
+    def test_ambiguous_first_question_stays_queued_and_does_not_block(self):
+        self.fill(forwarded(1, date=100), forwarded(2, GRAMMAR_QUESTION, date=200))
+        items = self.with_topics()
+        self.assertEqual([(q.text, t) for q, t in items][0], (FIRST_QUESTION, set()))
+        self.assertEqual(choose_reader_question(items, EVIDENCE).text, GRAMMAR_QUESTION)
+        self.assertEqual([q.text for q in pending_questions(self.inbox_db, self.prod_db)],
+                         [FIRST_QUESTION, GRAMMAR_QUESTION])
 
     def test_answered_question_leaves_the_queue(self):
         self.fill(forwarded(1, date=100))
@@ -368,8 +381,33 @@ class SufficiencyTests(unittest.TestCase):
     def question(self, text):
         return InboxQuestion(CHAT, 1, 1, text, "h")
 
-    def test_first_question_routes_to_grammar(self):
-        self.assertEqual(reader_question_topics(self.question(FIRST_QUESTION), QUESTION_WEEK_TOPICS), {"grammar"})
+    def test_first_question_is_ambiguous_and_not_routed_to_grammar(self):
+        # «проговаривать окончания» may mean unpronounced word ends (speech sounds),
+        # not inflections; grammar evidence must not be used to answer it.
+        q = self.question(FIRST_QUESTION)
+        self.assertEqual(reader_question_topics(q, QUESTION_WEEK_TOPICS), set())
+        self.assertIsNone(choose_reader_question([(q, reader_question_topics(q, QUESTION_WEEK_TOPICS))], EVIDENCE))
+
+    def test_endings_without_grammatical_marker_are_not_grammar(self):
+        for text in ("Ребёнок глотает окончания слов, что делать?",
+                     "Почему ребенок говорит без окончаний?",
+                     "Ребенок не договаривает окончания, это норма?"):
+            self.assertNotIn("grammar", reader_question_topics(self.question(text), QUESTION_WEEK_TOPICS), text)
+
+    def test_grammatical_endings_still_route_to_grammar(self):
+        for text in (GRAMMAR_QUESTION,
+                     "Ребенок путает падежные окончания: как помочь?",
+                     "Ребёнок неправильно согласует окончания прилагательных",
+                     "Как научить ставить окончания глаголов прошедшего времени?"):
+            self.assertEqual(reader_question_topics(self.question(text), QUESTION_WEEK_TOPICS), {"grammar"}, text)
+
+    def test_repeated_keyword_in_one_sentence_counts_once(self):
+        # Real Hanen evidence: one sentence mentions grammar twice and says nothing about endings.
+        hanen = ("use language that is slightly ahead by speaking in short, simple sentences with correct "
+                 "grammar. Avoid leaving out words or simplifying grammar because it makes it harder for")
+        self.assertEqual(reader_question_support({"grammar"}, hanen), 1)
+        q = self.question(GRAMMAR_QUESTION)
+        self.assertIsNone(choose_reader_question([(q, {"grammar"})], hanen))
 
     def test_support_is_measured_on_factual_evidence(self):
         self.assertGreaterEqual(reader_question_support({"grammar"}, EVIDENCE), READER_MIN_KEYWORD_HITS)
@@ -378,14 +416,14 @@ class SufficiencyTests(unittest.TestCase):
     def test_single_passing_mention_is_not_enough(self):
         passing = "Babies babble before words. Later, grammar develops. Read books together daily."
         self.assertEqual(reader_question_support({"grammar"}, passing), 1)
-        q = self.question(FIRST_QUESTION)
+        q = self.question(GRAMMAR_QUESTION)
         self.assertIsNone(choose_reader_question([(q, {"grammar"})], passing))
         self.assertIs(choose_reader_question([(q, {"grammar"})], EVIDENCE), q)
 
     def test_topic_only_in_wider_window_does_not_qualify(self):
         factual = "Name pictures in a book and wait for the child to point."
         window = factual + " Plural endings and verb tense markers develop; model grammar."
-        q = self.question(FIRST_QUESTION)
+        q = self.question(GRAMMAR_QUESTION)
         self.assertIsNotNone(choose_reader_question([(q, {"grammar"})], window))
         self.assertIsNone(choose_reader_question([(q, {"grammar"})], factual))
 
@@ -522,6 +560,28 @@ class WorkflowContractTests(unittest.TestCase):
         job = next(iter(interactive["jobs"].values()))
         self.assertEqual(job["if"], "${{ vars.READER_INBOX_INGEST_ENABLED != '1' }}")
 
+    def test_ingest_resumes_only_from_the_last_successful_runs_snapshot(self):
+        wf = self.load("reader_inbox_ingest.yml")
+        self.assertEqual(wf["permissions"], {"contents": "read", "actions": "read"})
+        steps = wf["jobs"]["ingest"]["steps"]
+        names = [s.get("name") for s in steps]
+        find = names.index("Find the last successful ingest run")
+        restore = names.index("Restore reader question queue")
+        self.assertLess(names.index("Set up Python"), find)
+        self.assertLess(find, restore)
+        self.assertLess(restore, names.index("Ingest channel posts"))
+        self.assertIn("python -m src.services.reader_question_inbox predecessor", steps[find]["run"])
+        self.assertIn("status=success", steps[find]["run"])
+        step = steps[restore]
+        self.assertEqual(step["uses"], "actions/cache/restore@v5")
+        self.assertEqual(step["if"], "${{ steps.predecessor.outputs.run_id != '' }}")
+        self.assertEqual(step["with"]["key"],
+                         "reader-inbox-v1-${{ github.ref_name }}-${{ steps.predecessor.outputs.run_id }}")
+        self.assertNotIn("restore-keys", step["with"])
+        self.assertEqual(step["with"]["fail-on-cache-miss"], "${{ !inputs.bootstrap }}")
+        save = next(s for s in steps if s.get("uses") == "actions/cache/save@v5")
+        self.assertEqual(save["with"]["key"], "reader-inbox-v1-${{ github.ref_name }}-${{ github.run_id }}")
+
     def test_publisher_only_restores_queue_and_is_off_by_default(self):
         wf = self.load("post.yml")
         job = next(iter(wf["jobs"].values()))
@@ -532,6 +592,71 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertEqual(queue_steps[0]["uses"], "actions/cache/restore@v5")
         state_paths = [s["with"]["path"] for s in steps if "actions/cache" in str(s.get("uses", ""))]
         self.assertEqual(state_paths.count(".state"), 4)
+
+
+
+class PredecessorSnapshotTests(unittest.TestCase):
+    """The ingest run resumes only from the newest successful run's own snapshot."""
+
+    @staticmethod
+    def run_entry(run_id, run_number, conclusion="success"):
+        return {"id": run_id, "run_number": run_number, "status": "completed", "conclusion": conclusion}
+
+    def test_newest_successful_earlier_run_is_chosen(self):
+        payload = {"workflow_runs": [
+            self.run_entry(900, 9),                     # the current run (a re-run attempt)
+            self.run_entry(800, 8, "failure"),
+            self.run_entry(700, 7),
+            self.run_entry(500, 5),
+            self.run_entry(True, 99),                   # malformed id
+        ]}
+        self.assertEqual(rq.latest_successful_run_id(payload, 900), 700)
+        self.assertEqual(rq.latest_successful_run_id(payload, 1000), 900)
+
+    def test_no_successful_run_means_no_snapshot(self):
+        payload = {"workflow_runs": [self.run_entry(800, 8, "cancelled")]}
+        self.assertIsNone(rq.latest_successful_run_id(payload, 900))
+        with self.assertRaises(ValueError):
+            rq.latest_successful_run_id({"message": "Bad credentials"}, 900)
+
+    def test_cli_prints_run_id_or_empty_line(self):
+        import io
+        import json
+        for payload, expected in (({"workflow_runs": [self.run_entry(700, 7)]}, "700\n"),
+                                  ({"workflow_runs": []}, "\n")):
+            out = io.StringIO()
+            with mock.patch.dict("os.environ", {"GITHUB_RUN_ID": "900"}), \
+                    mock.patch("sys.stdin", io.StringIO(json.dumps(payload))), mock.patch("sys.stdout", out):
+                self.assertEqual(rq.main(["predecessor"]), 0)
+            self.assertEqual(out.getvalue(), expected)
+
+    def test_an_older_snapshot_would_lose_confirmed_questions(self):
+        """Why the restore uses no prefix fallback (Telegram getUpdates semantics)."""
+        server = {1: forwarded(1, GRAMMAR_QUESTION), 2: forwarded(2, "Ребенок путает падежные окончания?")}
+
+        def fetch(offset):
+            if offset is not None:
+                for update_id in [u for u in server if u < offset]:
+                    del server[update_id]  # confirmed: Telegram drops it for good
+            return [server[u] for u in sorted(server)]
+
+        def run(snapshot):
+            conn = sqlite3.connect(":memory:")
+            if snapshot is not None:
+                snapshot.backup(conn)
+            ingest_updates(ReaderQuestionInbox(conn), fetch, CHAT)
+            return conn
+
+        def texts(conn):
+            return [q.text for q in ReaderQuestionInbox(conn).pending(set())]
+
+        s0 = sqlite3.connect(":memory:")    # snapshot saved before the questions arrived
+        ReaderQuestionInbox(s0).set_offset(0)
+        s1 = run(s0)                        # stores both questions, confirms nothing
+        s2 = run(s1)                        # confirms both; its snapshot still holds them
+        self.assertEqual(server, {})
+        self.assertEqual(len(texts(run(s2))), 2)   # newest successful snapshot: nothing lost
+        self.assertEqual(texts(run(s0)), [])       # older snapshot (prefix fallback): both gone
 
 
 if __name__ == "__main__":

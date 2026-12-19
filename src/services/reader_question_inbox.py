@@ -227,8 +227,11 @@ _ANSWERS_DDL = """CREATE TABLE IF NOT EXISTS reader_question_answers (
     rubric_id TEXT NOT NULL
 )"""
 
-# Minimum occurrences of the question topic's keywords in the *factual*
-# evidence (the text the model sees). One passing mention is not enough.
+# Minimum number of *distinct* keywords of the question topic in the factual
+# evidence (the text the model sees). One passing mention, or one word repeated
+# in a single sentence, is not enough. This is only a pre-filter: whether the
+# evidence answers the question is decided by the model, which must return
+# NO_DATA otherwise, and by the publisher's output checks.
 READER_MIN_KEYWORD_HITS = 2
 
 
@@ -299,14 +302,28 @@ def pending_questions(inbox_db_path, answers_db_path) -> list[InboxQuestion]:
     return [InboxQuestion(*row) for row in rows if row[4] not in answered]
 
 
+# «Окончания» alone is ambiguous: grammatical inflections («падежные окончания»)
+# or the ends of words a child does not pronounce («глотает окончания»), which
+# is a speech-sound question. Without an explicit grammatical marker such a
+# question is not routed to grammar evidence; it stays in the queue.
+_GRAMMATICAL_ENDINGS_MARKER = re.compile(
+    r"грамматич|падеж|склон|спряж|спряг|согласов|согласу|множественн|единственн|числ[оаеу]"
+    r"|времен|прошедш|будущ|\bрод[аеу]?\b|grammar|morpholog|plural|tense"
+)
+
+
 def reader_question_topics(question: InboxQuestion, allowed_topics) -> set[str]:
     from src.services.topic_policy import detect_evidence_topics
 
-    return set(detect_evidence_topics(question.text)) & set(allowed_topics)
+    topics = set(detect_evidence_topics(question.text)) & set(allowed_topics)
+    text = _normalize_question(question.text)
+    if "окончани" in text and not _GRAMMATICAL_ENDINGS_MARKER.search(text):
+        topics.discard("grammar")
+    return topics
 
 
 def reader_question_support(question_topics: set[str], evidence_text: str) -> int:
-    """Occurrences of the question topics' keywords in the factual evidence."""
+    """Distinct question-topic keywords present in the factual evidence."""
     from src.services.topic_policy import TOPIC_DEFINITIONS
 
     text = (evidence_text or "").lower().replace("ё", "е")
@@ -315,7 +332,7 @@ def reader_question_support(question_topics: set[str], evidence_text: str) -> in
         for topic in question_topics if topic in TOPIC_DEFINITIONS
         for keyword in TOPIC_DEFINITIONS[topic].keywords
     }
-    return sum(text.count(keyword) for keyword in keywords)
+    return sum(1 for keyword in keywords if keyword in text)
 
 
 def choose_reader_question(candidates, evidence_text: str):
@@ -341,15 +358,43 @@ def output_preserves_question(plain: str, question: InboxQuestion) -> bool:
     return bool(match) and _normalize_question(match.group(1)) == _normalize_question(question.text)
 
 
+def latest_successful_run_id(runs_payload, current_run_id: int) -> int | None:
+    """Run id of the newest earlier successful ingest run, or None.
+
+    Its saved queue is the only snapshot that is safe to resume from: every run
+    confirms only updates up to the offset of the queue it restored, so that
+    snapshot holds every question Telegram has already dropped. An older
+    snapshot (what a prefix cache restore returns once newer entries are gone)
+    would make this run confirm past questions it does not hold.
+    """
+    runs = runs_payload.get("workflow_runs") if isinstance(runs_payload, dict) else None
+    if not isinstance(runs, list):
+        raise ValueError("workflow_runs_missing")
+    eligible = [
+        run for run in runs
+        if isinstance(run, dict)
+        and run.get("conclusion") == "success"
+        and _positive_id(run.get("id")) and _positive_id(run.get("run_number"))
+        and run["id"] != current_run_id
+    ]
+    return max(eligible, key=lambda run: run["run_number"])["id"] if eligible else None
+
+
 def main(argv=None) -> int:
-    """`python -m src.services.reader_question_inbox ingest` for the ingest workflow."""
+    """`python -m src.services.reader_question_inbox ingest|predecessor` for the ingest workflow."""
+    import json
     import os
     import sys
     from pathlib import Path
 
     args = list(sys.argv[1:] if argv is None else argv)
+    if args == ["predecessor"]:
+        # stdin: GitHub "list workflow runs" JSON; stdout: run id or empty line.
+        run_id = latest_successful_run_id(json.load(sys.stdin), int(os.environ["GITHUB_RUN_ID"]))
+        print("" if run_id is None else run_id)
+        return 0
     if args != ["ingest"]:
-        print("usage: python -m src.services.reader_question_inbox ingest", file=sys.stderr)
+        print("usage: python -m src.services.reader_question_inbox ingest|predecessor", file=sys.stderr)
         return 2
     raw_chat = os.getenv("READER_INBOX_CHAT_ID", "").strip()
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()

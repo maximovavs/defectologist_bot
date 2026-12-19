@@ -120,6 +120,9 @@ jobs:
       STATE_SCOPE: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.target_channel || 'prod' }}
       TEST_DB_VERSION: "v12"
       STATE_CACHE_VERSION: "v12"
+      # Reader question backlog (question_week): read-only here, off by default.
+      READER_INBOX_ENABLED: ${{ vars.READER_INBOX_ENABLED || '0' }}
+      READER_INBOX_DB: ".reader_inbox/inbox.sqlite3"
 
       # важно для logorina.ru (плохой TLS)
       INSECURE_TLS_DOMAINS: "logorina.ru"
@@ -223,6 +226,15 @@ jobs:
           echo "PRODUCTION_STATE_RESTORED=1" >> "$GITHUB_ENV"
           echo "PROD_STATE_CONTINUITY_OK=1" >> "$GITHUB_ENV"
           echo "continuity_ok=true" >> "$GITHUB_OUTPUT"
+
+      - name: Restore reader question queue (read-only)
+        if: ${{ env.READER_INBOX_ENABLED == '1' }}
+        uses: actions/cache/restore@v5
+        with:
+          path: .reader_inbox
+          key: reader-inbox-v1-${{ github.ref_name }}-${{ github.run_id }}
+          restore-keys: |
+            reader-inbox-v1-${{ github.ref_name }}-
 
       - name: Set up Python
         uses: actions/setup-python@v6

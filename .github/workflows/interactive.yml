@@ -17,8 +17,15 @@ on:
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
+# Long-polling consumes getUpdates and resets allowed_updates for the token;
+# never run it alongside the reader question ingest.
+concurrency:
+  group: telegram-get-updates
+  cancel-in-progress: false
+
 jobs:
   run_interactive_bot:
+    if: ${{ vars.READER_INBOX_INGEST_ENABLED != '1' }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
 

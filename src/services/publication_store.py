@@ -9,7 +9,7 @@ import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from sentence_transformers import SentenceTransformer, util
 
@@ -839,7 +839,15 @@ class PublicationStore:
         rubric_id: str,
         rubric_title: str,
         source_domain: str,
+        reader_answer: Optional[Dict[str, Any]] = None,
     ) -> None:
+        # A reader question is closed in the same transaction as its post, and
+        # only with a valid delivered message id; validated before any write.
+        reader_answer_params = None
+        if reader_answer is not None:
+            from src.services.reader_question_inbox import validate_reader_answer
+
+            reader_answer_params = validate_reader_answer(reader_answer)
         body_norm = normalize_publication_text(body_text)
         evidence_norm = normalize_publication_text(evidence_text)
         vectors = text_batch_to_embeddings([body_norm, evidence_norm])
@@ -898,6 +906,10 @@ class PublicationStore:
                     raise PublicationDeliveryStateBlocked(
                         "confirmed_delivery_attempt_missing_during_record"
                     )
+            if reader_answer_params is not None:
+                from src.services.reader_question_inbox import insert_reader_answer
+
+                insert_reader_answer(conn, reader_answer_params)
             conn.commit()
 
         if confirmed_attempt_key:

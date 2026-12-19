@@ -35,6 +35,11 @@ on:
       - "tests/test_parent_step_count_policy.py"
       - "tests/test_poll_builder.py"
       - "tests/test_pro_friendly_repair.py"
+      - "src/services/reader_question_inbox.py"
+      - "tests/test_reader_question_inbox.py"
+      - "tests/test_reader_question_backlog.py"
+      - ".github/workflows/reader_inbox_ingest.yml"
+      - ".github/workflows/interactive.yml"
       - "tests/test_response_decoding.py"
       - "tests/test_rubric_quality.py"
       - "tests/test_thematic_parents_policy.py"
@@ -116,6 +121,9 @@ jobs:
             tests/test_parent_step_count_policy.py \
             tests/test_poll_builder.py \
             tests/test_pro_friendly_repair.py \
+            src/services/reader_question_inbox.py \
+            tests/test_reader_question_inbox.py \
+            tests/test_reader_question_backlog.py \
             tests/test_response_decoding.py \
             tests/test_rubric_quality.py \
             tests/test_thematic_parents_policy.py \
@@ -190,6 +198,8 @@ jobs:
               "tests.test_parent_step_count_policy",
               "tests.test_poll_builder",
               "tests.test_pro_friendly_repair",
+              "tests.test_reader_question_inbox",
+              "tests.test_reader_question_backlog",
               "tests.test_response_decoding",
               "tests.test_rubric_quality",
               "tests.test_thematic_parents_policy",

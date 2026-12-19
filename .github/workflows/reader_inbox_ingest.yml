@@ -12,12 +12,18 @@ on:
   schedule:
     - cron: "23 */3 * * *"
   workflow_dispatch:
+    inputs:
+      bootstrap:
+        description: "Create the queue on first run (or after a confirmed cache loss)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+# Shared with interactive.yml: only one getUpdates consumer at a time.
 concurrency:
-  group: reader-inbox-ingest
+  group: telegram-get-updates
   cancel-in-progress: false
 
 jobs:
@@ -52,6 +58,8 @@ jobs:
           # The editorial channel is the existing test/alert channel (TELEGRAM_DRAFTS_CHAT_ID);
           # an optional numeric override can be set as the READER_INBOX_CHAT_ID variable.
           READER_INBOX_CHAT_ID: ${{ vars.READER_INBOX_CHAT_ID || secrets.TELEGRAM_DRAFTS_CHAT_ID }}
+          # A cache miss stops before getUpdates unless bootstrap was requested.
+          READER_INBOX_BOOTSTRAP: ${{ inputs.bootstrap && '1' || '0' }}
         run: python -m src.services.reader_question_inbox ingest
 
       - name: Save reader question queue

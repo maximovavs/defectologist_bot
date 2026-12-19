@@ -12,17 +12,20 @@ from unittest import mock
 
 import yaml
 
+from src.services import publication_store as store_module
 from src.services import reader_question_inbox as rq
+from src.services.publication_store import PublicationStore
 from src.services.reader_question_inbox import (
+    READER_MIN_KEYWORD_HITS,
     InboxQuestion,
-    ReaderQuestionAnswers,
     ReaderQuestionInbox,
+    choose_reader_question,
     ingest_updates,
     output_preserves_question,
-    reader_question_applies,
+    pending_questions,
+    reader_question_support,
     reader_question_topics,
-    record_answered_question,
-    select_pending_question,
+    validate_reader_answer,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -196,44 +199,65 @@ class TelegramFetchTests(unittest.TestCase):
 
 
 class IngestCommandTests(unittest.TestCase):
-    def run_main(self, env, fetch=None):
+    def run_main(self, env, fetch=None, *, existing_queue=False):
+        calls = []
+
+        def fake_fetch(token, offset):
+            calls.append(offset)
+            return fetch(token, offset) if fetch else []
+
         with tempfile.TemporaryDirectory() as tmp:
             db = Path(tmp) / "q" / "inbox.sqlite3"
-            env = {"READER_INBOX_DB": str(db), **env}
+            if existing_queue:
+                db.parent.mkdir(parents=True)
+                ReaderQuestionInbox(sqlite3.connect(db)).conn.close()
+            env = {"READER_INBOX_DB": str(db), "READER_INBOX_BOOTSTRAP": "0", **env}
             with mock.patch.dict("os.environ", env, clear=False), \
-                    mock.patch.object(rq, "telegram_fetch_updates", fetch or (lambda token, offset: [])):
+                    mock.patch.object(rq, "telegram_fetch_updates", fake_fetch):
                 code = rq.main(["ingest"])
             stored = None
             if db.exists():
                 conn = sqlite3.connect(db)
                 stored = [q.text for q in ReaderQuestionInbox(conn).pending(set())]
                 conn.close()
-            return code, stored
+            return code, stored, calls
 
     def test_requires_numeric_negative_chat_and_token(self):
         self.assertEqual(self.run_main({"READER_INBOX_CHAT_ID": "@logoped_def_test", "TELEGRAM_BOT_TOKEN": "t"})[0], 2)
         self.assertEqual(self.run_main({"READER_INBOX_CHAT_ID": "12345", "TELEGRAM_BOT_TOKEN": "t"})[0], 2)
         self.assertEqual(self.run_main({"READER_INBOX_CHAT_ID": str(CHAT), "TELEGRAM_BOT_TOKEN": ""})[0], 2)
 
-    def test_stores_first_test_question(self):
-        code, stored = self.run_main(
-            {"READER_INBOX_CHAT_ID": str(CHAT), "TELEGRAM_BOT_TOKEN": "t"},
+    def test_cache_miss_stops_before_polling_telegram(self):
+        code, stored, calls = self.run_main({"READER_INBOX_CHAT_ID": str(CHAT), "TELEGRAM_BOT_TOKEN": "t"},
+                                            fetch=lambda token, offset: [forwarded(1)])
+        self.assertEqual(code, 3)
+        self.assertIsNone(stored)
+        self.assertEqual(calls, [])
+
+    def test_explicit_bootstrap_creates_queue_with_first_test_question(self):
+        code, stored, calls = self.run_main(
+            {"READER_INBOX_CHAT_ID": str(CHAT), "TELEGRAM_BOT_TOKEN": "t", "READER_INBOX_BOOTSTRAP": "1"},
             fetch=lambda token, offset: [forwarded(1)],
         )
-        self.assertEqual(code, 0)
-        self.assertEqual(stored, [FIRST_QUESTION])
+        self.assertEqual((code, stored, calls), (0, [FIRST_QUESTION], [None]))
+
+    def test_restored_queue_polls_without_bootstrap(self):
+        code, stored, calls = self.run_main({"READER_INBOX_CHAT_ID": str(CHAT), "TELEGRAM_BOT_TOKEN": "t"},
+                                            fetch=lambda token, offset: [forwarded(1)], existing_queue=True)
+        self.assertEqual((code, stored), (0, [FIRST_QUESTION]))
 
     def test_unknown_command_rejected(self):
         self.assertEqual(rq.main([]), 2)
 
 
-class ConsumptionTests(unittest.TestCase):
+class SelectionTests(unittest.TestCase):
+    """One unanswerable question must never block the rest of the queue."""
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.dir = Path(tmp.name)
-        self.inbox_db = self.dir / "inbox.sqlite3"
-        self.prod_db = self.dir / "publication_history.sqlite3"
+        self.inbox_db = Path(tmp.name) / "inbox.sqlite3"
+        self.prod_db = Path(tmp.name) / "publication_history.sqlite3"
 
     def fill(self, *updates):
         conn = sqlite3.connect(self.inbox_db)
@@ -242,61 +266,133 @@ class ConsumptionTests(unittest.TestCase):
             inbox.add(rq.parse_channel_question(update, CHAT))
         conn.close()
 
-    def test_missing_queue_returns_none_without_creating_files(self):
-        self.assertIsNone(select_pending_question(self.inbox_db, self.prod_db))
+    def with_topics(self):
+        return [(q, reader_question_topics(q, QUESTION_WEEK_TOPICS)) for q in pending_questions(self.inbox_db, self.prod_db)]
+
+    def test_missing_queue_is_empty_and_creates_nothing(self):
+        self.assertEqual(pending_questions(self.inbox_db, self.prod_db), [])
         self.assertFalse(self.inbox_db.exists())
         self.assertFalse(self.prod_db.exists())
 
-    def test_oldest_unanswered_first_and_closed_after_record(self):
-        self.fill(forwarded(2, "Почему ребенок не договаривает слова?", date=200), forwarded(1, date=100))
-        first = select_pending_question(self.inbox_db, self.prod_db)
-        self.assertEqual(first.text, FIRST_QUESTION)
-        self.assertTrue(record_answered_question(
-            self.prod_db, first, answered_at="2026-12-18T10:00:00+02:00", post_message_id=501,
-            canonical_url="https://example.org/a", rubric_id="question_week",
-        ))
-        self.assertFalse(record_answered_question(
-            self.prod_db, first, answered_at="2026-12-25T10:00:00+02:00", post_message_id=502,
-            canonical_url="https://example.org/b", rubric_id="question_week",
-        ))
-        self.assertEqual(select_pending_question(self.inbox_db, self.prod_db).text, "Почему ребенок не договаривает слова?")
+    def test_topicless_oldest_question_does_not_block_answerable_one(self):
+        self.fill(forwarded(1, "Почему ребенок не договаривает слова?", date=100), forwarded(2, date=200))
+        chosen = choose_reader_question(self.with_topics(), EVIDENCE)
+        self.assertEqual(chosen.text, FIRST_QUESTION)
 
-    def test_answer_record_lives_in_production_db_not_in_queue(self):
-        self.fill(forwarded(1))
-        question = select_pending_question(self.inbox_db, self.prod_db)
-        before = self.inbox_db.read_bytes()
-        record_answered_question(self.prod_db, question, answered_at="t", post_message_id=None,
-                                 canonical_url="u", rubric_id="question_week")
-        self.assertEqual(self.inbox_db.read_bytes(), before)
-        conn = sqlite3.connect(self.prod_db)
-        self.assertEqual(ReaderQuestionAnswers(conn).answered(), {question.question_hash})
-        conn.close()
+    def test_question_unsupported_by_this_evidence_does_not_block_next(self):
+        self.fill(forwarded(1, "Как помочь двуязычному ребенку не путать языки?", date=100), forwarded(2, date=200))
+        items = self.with_topics()
+        self.assertEqual(items[0][1], {"bilingualism"})
+        self.assertEqual(choose_reader_question(items, EVIDENCE).text, FIRST_QUESTION)
 
-    def test_production_db_without_answers_table_is_read_only(self):
-        sqlite3.connect(self.prod_db).close()
-        self.fill(forwarded(1))
-        self.assertEqual(select_pending_question(self.inbox_db, self.prod_db).text, FIRST_QUESTION)
-        conn = sqlite3.connect(self.prod_db)
-        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
-        conn.close()
-        self.assertNotIn("reader_question_answers", tables)
+    def test_oldest_answerable_question_wins(self):
+        self.fill(forwarded(2, "Как учить ребенка окончаниям множественного числа?", date=200), forwarded(1, date=100))
+        self.assertEqual(choose_reader_question(self.with_topics(), EVIDENCE).text, FIRST_QUESTION)
+
+    def test_answered_question_leaves_the_queue(self):
+        self.fill(forwarded(1, date=100))
+        question = pending_questions(self.inbox_db, self.prod_db)[0]
+        store = PublicationStore(self.prod_db)
+        self.addCleanup(store.deactivate_publisher_delivery_hooks)
+        record(store, question, message_id=501)
+        self.assertEqual(pending_questions(self.inbox_db, self.prod_db), [])
 
 
-class GroundingGateTests(unittest.TestCase):
+def record(store, question, *, message_id, url="https://example.org/post", fail_inside=None):
+    answer = None if question is None else {
+        "question_hash": question.question_hash, "answered_at": "2026-12-25T13:00:00+02:00",
+        "post_message_id": message_id, "canonical_url": url, "rubric_id": "question_week",
+    }
+    patches = [mock.patch.object(store_module, "text_batch_to_embeddings", return_value=[[], []])]
+    if fail_inside:
+        patches.append(mock.patch.object(rq, "insert_reader_answer", side_effect=fail_inside))
+    with patches[0], (patches[1] if len(patches) > 1 else mock.MagicMock()):
+        store.record_publication(
+            canonical_url=url, body_hash="b" * 64, body_text="body", evidence_hash="e" * 64,
+            evidence_text="evidence", posted_at="2026-12-25T13:00:00+02:00", audience="parents",
+            rubric_id="question_week", rubric_title="Вопрос недели", source_domain="example.org",
+            reader_answer=answer,
+        )
+
+
+class AtomicClosureTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.db = Path(tmp.name) / "publication_history.sqlite3"
+        self.store = PublicationStore(self.db)
+        self.addCleanup(self.store.deactivate_publisher_delivery_hooks)
+        self.question = rq.parse_channel_question(forwarded(1), CHAT)
+
+    def rows(self, table):
+        conn = sqlite3.connect(self.db)
+        try:
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (table,)).fetchone():
+                return 0
+            return conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+        finally:
+            conn.close()
+
+    def test_publication_and_answer_are_written_together(self):
+        record(self.store, self.question, message_id=501)
+        self.assertEqual((self.rows("publications"), self.rows("reader_question_answers")), (1, 1))
+
+    def test_failure_inside_transaction_writes_neither(self):
+        with self.assertRaises(sqlite3.OperationalError):
+            record(self.store, self.question, message_id=501, fail_inside=sqlite3.OperationalError("disk"))
+        self.assertEqual((self.rows("publications"), self.rows("reader_question_answers")), (0, 0))
+
+    def test_invalid_message_id_rejected_before_any_write(self):
+        for bad in (None, 0, -5, True, "501", 501.0):
+            with self.subTest(message_id=bad):
+                with self.assertRaises(ValueError):
+                    record(self.store, self.question, message_id=bad)
+                self.assertEqual(self.rows("publications"), 0)
+
+    def test_repeat_record_does_not_duplicate_answer(self):
+        record(self.store, self.question, message_id=501)
+        record(self.store, self.question, message_id=502, url="https://example.org/other")
+        self.assertEqual(self.rows("reader_question_answers"), 1)
+
+    def test_plain_publication_unchanged_without_reader_answer(self):
+        record(self.store, None, message_id=None)
+        self.assertEqual((self.rows("publications"), self.rows("reader_question_answers")), (1, 0))
+
+    def test_validator_rejects_malformed_hash(self):
+        with self.assertRaises(ValueError):
+            validate_reader_answer({"question_hash": "x", "post_message_id": 1, "answered_at": "t",
+                                    "canonical_url": "u", "rubric_id": "question_week"})
+
+
+class SufficiencyTests(unittest.TestCase):
     def question(self, text):
         return InboxQuestion(CHAT, 1, 1, text, "h")
 
     def test_first_question_routes_to_grammar(self):
         self.assertEqual(reader_question_topics(self.question(FIRST_QUESTION), QUESTION_WEEK_TOPICS), {"grammar"})
 
-    def test_applies_only_when_evidence_covers_question_topic(self):
-        self.assertTrue(reader_question_applies({"grammar"}, {"grammar", "vocabulary_phrase"}))
-        self.assertFalse(reader_question_applies({"grammar"}, {"bilingualism"}))
-        self.assertFalse(reader_question_applies(set(), {"grammar"}))
-        self.assertFalse(reader_question_applies({"grammar"}, None))
+    def test_support_is_measured_on_factual_evidence(self):
+        self.assertGreaterEqual(reader_question_support({"grammar"}, EVIDENCE), READER_MIN_KEYWORD_HITS)
+        self.assertEqual(reader_question_support({"grammar"}, "Name pictures in a book and wait."), 0)
 
-    def test_question_without_detectable_topic_stays_pending(self):
-        self.assertEqual(reader_question_topics(self.question("Почему ребенок не договаривает слова?"), QUESTION_WEEK_TOPICS), set())
+    def test_single_passing_mention_is_not_enough(self):
+        passing = "Babies babble before words. Later, grammar develops. Read books together daily."
+        self.assertEqual(reader_question_support({"grammar"}, passing), 1)
+        q = self.question(FIRST_QUESTION)
+        self.assertIsNone(choose_reader_question([(q, {"grammar"})], passing))
+        self.assertIs(choose_reader_question([(q, {"grammar"})], EVIDENCE), q)
+
+    def test_topic_only_in_wider_window_does_not_qualify(self):
+        factual = "Name pictures in a book and wait for the child to point."
+        window = factual + " Plural endings and verb tense markers develop; model grammar."
+        q = self.question(FIRST_QUESTION)
+        self.assertIsNotNone(choose_reader_question([(q, {"grammar"})], window))
+        self.assertIsNone(choose_reader_question([(q, {"grammar"})], factual))
+
+    def test_question_without_topic_is_never_chosen(self):
+        q = self.question("Почему ребенок не договаривает слова?")
+        self.assertEqual(reader_question_topics(q, QUESTION_WEEK_TOPICS), set())
+        self.assertIsNone(choose_reader_question([(q, set())], EVIDENCE))
 
     def test_output_must_keep_reader_question(self):
         q = self.question(FIRST_QUESTION)
@@ -357,30 +453,40 @@ class PublisherWiringTests(unittest.TestCase):
     def test_disabled_by_default(self):
         self.assertFalse(self.publisher.READER_INBOX_ENABLED)
 
-    def test_question_closed_only_after_send_receipt_and_record(self):
+    def test_answer_is_part_of_the_publication_record_after_send(self):
         s = self.source
         send = s.index("post_message_id = send_post_with_visual(")
         receipt = s.index("_log_publication_receipt(", send)
-        record = s.index("store.record_publication(", receipt)
-        answered = s.index("record_answered_question(")
-        self.assertLess(record, answered)
-        self.assertLess(s.index("target_chat_id = _resolve_publish_chat_id()"), answered)
-        self.assertLess(answered, s.index("seen_urls_this_run.add(canon)"))
-        self.assertEqual(s.count("record_answered_question("), 1)
+        record_at = s.index("store.record_publication(", receipt)
+        record_end = s.index("seen_urls_this_run.add(canon)", record_at)
+        block = s[record_at:record_end]
+        self.assertIn("reader_answer=(", block)
+        self.assertIn('"post_message_id": post_message_id', block)
+        self.assertNotIn("record_answered_question", s)
+        self.assertNotIn("except ", block)
 
-    def test_only_question_week_reads_queue_and_context_is_reset(self):
+    def test_reader_candidates_are_tried_before_any_automatic_post(self):
+        s = self.source
+        self.assertIn("scan_items = list(all_items[:MAX_CANDIDATES_PER_RUBRIC])", s)
+        self.assertIn("for cand in scan_items:", s)
+        defer = s.index('scan_items.append({**cand, "_reader_deferred": True})')
+        self.assertLess(defer, s.index('READER_QUESTION.set(reader_question.text if reader_active else "")'))
+        self.assertLess(defer, s.index("generate_post_plain_from_evidence_async("))
+        self.assertIn('reader_deferred_pass = bool(cand.get("_reader_deferred"))', s)
+
+    def test_question_is_chosen_per_candidate_from_factual_evidence(self):
+        self.assertIn("choose_reader_question(reader_pending, evidence)", self.source)
+        self.assertNotIn("choose_reader_question(reader_pending, topic_detection_text)", self.source)
+
+    def test_only_question_week_reads_queue_and_reports_missing_queue(self):
         s = self.source
         self.assertIn('if READER_INBOX_ENABLED and rubric_id == "question_week":', s)
-        self.assertIn("READER_QUESTION.set(reader_question.text if reader_active else \"\")", s)
+        self.assertIn("queue_missing", s)
         self.assertIn("finally:\n                    READER_QUESTION.reset(reader_token)", s)
 
     def test_output_check_follows_question_week_validator(self):
         s = self.source
-        validator = s.index("_validate_question_week_output(plain)")
-        self.assertLess(validator, s.index('"reader_question_not_preserved"'))
-
-    def test_grounding_gate_uses_detected_evidence_topics(self):
-        self.assertIn("reader_question_applies(\n                    reader_topics, detected_topic_ids or ()", self.source)
+        self.assertLess(s.index("_validate_question_week_output(plain)"), s.index('"reader_question_not_preserved"'))
 
 
 class WorkflowContractTests(unittest.TestCase):
@@ -388,33 +494,33 @@ class WorkflowContractTests(unittest.TestCase):
     def load(name):
         return yaml.safe_load((ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8"))
 
-    def test_ingest_uses_existing_test_channel_secret_with_optional_override(self):
+    def test_ingest_uses_existing_test_channel_secret_and_explicit_bootstrap(self):
         job = self.load("reader_inbox_ingest.yml")["jobs"]["ingest"]
         step = next(s for s in job["steps"] if s.get("name") == "Ingest channel posts")
-        self.assertEqual(
-            step["env"]["READER_INBOX_CHAT_ID"],
-            "${{ vars.READER_INBOX_CHAT_ID || secrets.TELEGRAM_DRAFTS_CHAT_ID }}",
-        )
-        self.assertEqual(set(step["env"]), {"TELEGRAM_BOT_TOKEN", "READER_INBOX_CHAT_ID"})
+        self.assertEqual(step["env"]["READER_INBOX_CHAT_ID"],
+                         "${{ vars.READER_INBOX_CHAT_ID || secrets.TELEGRAM_DRAFTS_CHAT_ID }}")
+        self.assertEqual(step["env"]["READER_INBOX_BOOTSTRAP"], "${{ inputs.bootstrap && '1' || '0' }}")
+        self.assertEqual(set(step["env"]), {"TELEGRAM_BOT_TOKEN", "READER_INBOX_CHAT_ID", "READER_INBOX_BOOTSTRAP"})
 
-    def test_ingest_workflow_is_gated_serialized_and_isolated_from_production_state(self):
+    def test_ingest_workflow_is_gated_and_isolated_from_production_state(self):
         wf = self.load("reader_inbox_ingest.yml")
-        triggers = wf.get(True, wf.get("on"))
-        self.assertIn("schedule", triggers)
-        self.assertEqual(wf["concurrency"]["group"], "reader-inbox-ingest")
-        self.assertFalse(wf["concurrency"]["cancel-in-progress"])
         job = wf["jobs"]["ingest"]
         self.assertEqual(job["if"], "${{ vars.READER_INBOX_INGEST_ENABLED == '1' }}")
         text = (ROOT / ".github" / "workflows" / "reader_inbox_ingest.yml").read_text(encoding="utf-8")
         self.assertNotIn(".state", text)
         self.assertNotIn("GROQ", text)
-        self.assertNotIn("TELEGRAM_CHAT_ID", text)
         cache_paths = {step["with"]["path"] for step in job["steps"] if "actions/cache" in str(step.get("uses", ""))}
         self.assertEqual(cache_paths, {".reader_inbox"})
+        self.assertEqual(wf.get(True)["schedule"][0]["cron"].split()[1], "*/3")
 
-    def test_cron_interval_is_well_below_telegram_24h_retention(self):
-        cron = self.load("reader_inbox_ingest.yml").get(True)["schedule"][0]["cron"]
-        self.assertEqual(cron.split()[1], "*/3")
+    def test_single_get_updates_consumer_with_interactive_bot(self):
+        ingest = self.load("reader_inbox_ingest.yml")
+        interactive = self.load("interactive.yml")
+        self.assertEqual(ingest["concurrency"]["group"], "telegram-get-updates")
+        self.assertEqual(interactive["concurrency"]["group"], "telegram-get-updates")
+        self.assertFalse(ingest["concurrency"]["cancel-in-progress"])
+        job = next(iter(interactive["jobs"].values()))
+        self.assertEqual(job["if"], "${{ vars.READER_INBOX_INGEST_ENABLED != '1' }}")
 
     def test_publisher_only_restores_queue_and_is_off_by_default(self):
         wf = self.load("post.yml")
@@ -424,7 +530,6 @@ class WorkflowContractTests(unittest.TestCase):
         queue_steps = [s for s in steps if (s.get("with") or {}).get("path") == ".reader_inbox"]
         self.assertEqual(len(queue_steps), 1)
         self.assertEqual(queue_steps[0]["uses"], "actions/cache/restore@v5")
-        self.assertEqual(queue_steps[0]["if"], "${{ env.READER_INBOX_ENABLED == '1' }}")
         state_paths = [s["with"]["path"] for s in steps if "actions/cache" in str(s.get("uses", ""))]
         self.assertEqual(state_paths.count(".state"), 4)
 

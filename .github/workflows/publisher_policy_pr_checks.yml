@@ -39,6 +39,7 @@ on:
       - "tests/test_reader_question_inbox.py"
       - "tests/test_reader_question_backlog.py"
       - ".github/workflows/reader_inbox_ingest.yml"
+      - ".github/workflows/interactive.yml"
       - "tests/test_response_decoding.py"
       - "tests/test_rubric_quality.py"
       - "tests/test_thematic_parents_policy.py"

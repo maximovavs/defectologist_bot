@@ -87,7 +87,8 @@ class ReaderQuestionInbox:
     """Append-only question queue plus the last confirmed Telegram update id.
 
     The caller owns the database and its persistence. Consumption is recorded
-    separately (ReaderQuestionAnswers) so the queue is never rewritten by the
+    separately (reader_question_answers, in the publication transaction) so the
+    queue is never rewritten by the
     publisher; answers follow the production continuity guard.
     """
 
@@ -218,34 +219,42 @@ def telegram_fetch_updates(token: str, offset: int | None, *, timeout: float = 3
 # queue itself is only read by the publisher, never rewritten.
 # ---------------------------------------------------------------------------
 
-class ReaderQuestionAnswers:
-    def __init__(self, conn: sqlite3.Connection) -> None:
-        self.conn = conn
-        with conn:
-            conn.execute(
-                """CREATE TABLE IF NOT EXISTS reader_question_answers (
-                    question_hash TEXT PRIMARY KEY NOT NULL,
-                    answered_at TEXT NOT NULL,
-                    post_message_id INTEGER,
-                    canonical_url TEXT NOT NULL,
-                    rubric_id TEXT NOT NULL
-                )"""
-            )
+_ANSWERS_DDL = """CREATE TABLE IF NOT EXISTS reader_question_answers (
+    question_hash TEXT PRIMARY KEY NOT NULL,
+    answered_at TEXT NOT NULL,
+    post_message_id INTEGER NOT NULL,
+    canonical_url TEXT NOT NULL,
+    rubric_id TEXT NOT NULL
+)"""
 
-    def answered(self) -> set[str]:
-        return {row[0] for row in self.conn.execute("SELECT question_hash FROM reader_question_answers")}
+# Minimum occurrences of the question topic's keywords in the *factual*
+# evidence (the text the model sees). One passing mention is not enough.
+READER_MIN_KEYWORD_HITS = 2
 
-    def mark_answered(self, question_hash: str, *, answered_at: str, post_message_id: object,
-                      canonical_url: str, rubric_id: str) -> bool:
-        message_id = post_message_id if type(post_message_id) is int else None
-        with self.conn:
-            cursor = self.conn.execute(
-                """INSERT INTO reader_question_answers
-                   (question_hash, answered_at, post_message_id, canonical_url, rubric_id)
-                   VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING""",
-                (question_hash, answered_at, message_id, canonical_url, rubric_id),
-            )
-        return cursor.rowcount == 1
+
+def validate_reader_answer(reader_answer: dict) -> tuple:
+    """Return insert parameters or raise before anything is written."""
+    question_hash = reader_answer.get("question_hash")
+    message_id = reader_answer.get("post_message_id")
+    if not isinstance(question_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", question_hash):
+        raise ValueError("reader_answer_invalid_question_hash")
+    if type(message_id) is not int or message_id <= 0:
+        raise ValueError("reader_answer_invalid_post_message_id")
+    fields = tuple(reader_answer.get(key) for key in ("answered_at", "canonical_url", "rubric_id"))
+    if not all(isinstance(value, str) and value for value in fields):
+        raise ValueError("reader_answer_incomplete")
+    return (question_hash, fields[0], message_id, fields[1], fields[2])
+
+
+def insert_reader_answer(conn: sqlite3.Connection, params: tuple) -> None:
+    """Write inside the caller's open transaction (publication record)."""
+    conn.execute(_ANSWERS_DDL)
+    conn.execute(
+        """INSERT INTO reader_question_answers
+           (question_hash, answered_at, post_message_id, canonical_url, rubric_id)
+           VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING""",
+        params,
+    )
 
 
 def answered_question_hashes(answers_db_path) -> set[str]:
@@ -266,25 +275,13 @@ def answered_question_hashes(answers_db_path) -> set[str]:
         conn.close()
 
 
-def record_answered_question(answers_db_path, question: InboxQuestion, *, answered_at: str,
-                             post_message_id: object, canonical_url: str, rubric_id: str) -> bool:
-    conn = sqlite3.connect(str(answers_db_path))
-    try:
-        return ReaderQuestionAnswers(conn).mark_answered(
-            question.question_hash, answered_at=answered_at, post_message_id=post_message_id,
-            canonical_url=canonical_url, rubric_id=rubric_id,
-        )
-    finally:
-        conn.close()
-
-
-def select_pending_question(inbox_db_path, answers_db_path) -> InboxQuestion | None:
-    """Oldest stored question without a recorded answer; never creates files."""
+def pending_questions(inbox_db_path, answers_db_path) -> list[InboxQuestion]:
+    """All stored questions without a recorded answer, oldest first; read-only."""
     from pathlib import Path
 
     path = Path(inbox_db_path)
     if not path.exists():
-        return None
+        return []
     answered = answered_question_hashes(answers_db_path)
     conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     try:
@@ -292,17 +289,14 @@ def select_pending_question(inbox_db_path, answers_db_path) -> InboxQuestion | N
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'reader_question_inbox'"
         ).fetchone()
         if not exists:
-            return None
+            return []
         rows = conn.execute(
             """SELECT channel_id, message_id, posted_at, text, question_hash
                FROM reader_question_inbox ORDER BY posted_at, channel_id, message_id"""
         ).fetchall()
     finally:
         conn.close()
-    for row in rows:
-        if row[4] not in answered:
-            return InboxQuestion(*row)
-    return None
+    return [InboxQuestion(*row) for row in rows if row[4] not in answered]
 
 
 def reader_question_topics(question: InboxQuestion, allowed_topics) -> set[str]:
@@ -311,9 +305,29 @@ def reader_question_topics(question: InboxQuestion, allowed_topics) -> set[str]:
     return set(detect_evidence_topics(question.text)) & set(allowed_topics)
 
 
-def reader_question_applies(question_topics: set[str], evidence_topics) -> bool:
-    """Grounding gate: the evidence must cover a topic detected in the question."""
-    return bool(question_topics) and bool(question_topics & set(evidence_topics or ()))
+def reader_question_support(question_topics: set[str], evidence_text: str) -> int:
+    """Occurrences of the question topics' keywords in the factual evidence."""
+    from src.services.topic_policy import TOPIC_DEFINITIONS
+
+    text = (evidence_text or "").lower().replace("ё", "е")
+    keywords = {
+        keyword.lower().replace("ё", "е")
+        for topic in question_topics if topic in TOPIC_DEFINITIONS
+        for keyword in TOPIC_DEFINITIONS[topic].keywords
+    }
+    return sum(text.count(keyword) for keyword in keywords)
+
+
+def choose_reader_question(candidates, evidence_text: str):
+    """Oldest pending question this evidence can answer; others never block it.
+
+    `candidates` is a FIFO sequence of (question, topics). A question without
+    a detectable topic is skipped, not selected and not blocking.
+    """
+    for question, topics in candidates:
+        if topics and reader_question_support(topics, evidence_text) >= READER_MIN_KEYWORD_HITS:
+            return question
+    return None
 
 
 def _normalize_question(text: str) -> str:
@@ -348,6 +362,11 @@ def main(argv=None) -> int:
         print("[READER_INBOX][STOP] numeric negative channel id and bot token required", file=sys.stderr)
         return 2
     db_path = Path(os.getenv("READER_INBOX_DB", ".reader_inbox/inbox.sqlite3"))
+    if not db_path.exists() and os.getenv("READER_INBOX_BOOTSTRAP", "").strip() != "1":
+        # A missing queue is a cache miss, not an empty backlog: polling now would
+        # confirm Telegram updates into a fresh file and lose the stored questions.
+        print("::error::reader_inbox_queue_missing (run once with bootstrap to create it)", file=sys.stderr)
+        return 3
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path))
     try:

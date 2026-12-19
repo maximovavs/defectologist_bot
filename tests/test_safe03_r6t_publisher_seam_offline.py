@@ -69,7 +69,7 @@ class R6TSeamTests(unittest.TestCase):
         self.assertEqual(text.count(u_guard),1)
         legacy = text.replace(a, '').replace(b, '').replace(u_const, '').replace(u_guard, '')
         self.assertEqual(hashlib.sha256(legacy.encode()).hexdigest(),
-                         '144698078dc0e84de7b445a793eba4f3c2fb4a8367e10acb34144739a269d9f2')
+                         '2e7a66b5af7f7f12b1c04e6fffee97ab0bc4b391453cec009bc4f6063196a0f1')
 
     def test_ast_on_guard_stops_before_a_send(self):
         import ast

@@ -56,6 +56,7 @@ from bs4 import BeautifulSoup
 from dateutil import tz
 
 from src.services.llm_generator import (
+    READER_QUESTION,
     _extract_myth_fact_claim,
     _validate_question_week_output,
     gemini_text_provider_status,
@@ -65,6 +66,13 @@ from src.services.llm_generator import (
     validate_pro_evidence_for_generation,
 )
 from src.services.publication_store import PublicationDeliveryStateBlocked, PublicationStore
+from src.services.reader_question_inbox import (
+    output_preserves_question,
+    reader_question_applies,
+    reader_question_topics,
+    record_answered_question,
+    select_pending_question,
+)
 
 # SAFE03 R6-T: reviewed local integration seam. Hard OFF in production.
 # Never enable until the existing delivery hook and reservation share one lifecycle.
@@ -104,7 +112,11 @@ TARGET_CHANNEL = os.getenv("TARGET_CHANNEL", "").strip().lower()
 POLLINATIONS_TOKEN = os.getenv("POLLINATIONS_TOKEN", "").strip()
 
 DRY_RUN = os.getenv("DRY_RUN", "0").strip().lower() in ("1", "true", "yes")
-POST_POLLS_ENABLED = os.getenv("POST_POLLS_ENABLED", "0").strip().lower() in ("1", "true", "yes")
+# Reader question backlog (question_week). Off unless explicitly enabled; the
+# queue file is produced by the separate ingest workflow and only read here.
+READER_INBOX_ENABLED = os.getenv("READER_INBOX_ENABLED", "0").strip().lower() in ("1", "true", "yes")
+READER_INBOX_DB = Path(os.getenv("READER_INBOX_DB", "").strip() or (ROOT / ".reader_inbox" / "inbox.sqlite3"))
+POST_POLLS_ENABLED =os.getenv("POST_POLLS_ENABLED", "0").strip().lower() in ("1", "true", "yes")
 _POST_ENGAGEMENT_MODE_RAW = os.getenv("POST_ENGAGEMENT_MODE", "").strip().lower()
 if _POST_ENGAGEMENT_MODE_RAW in {"auto", "polls_only", "off"}:
     POST_ENGAGEMENT_MODE = _POST_ENGAGEMENT_MODE_RAW
@@ -2702,6 +2714,25 @@ async def amain() -> None:
 
             rubric_skips = 0
 
+            reader_question = None
+            reader_topics: set[str] = set()
+            if READER_INBOX_ENABLED and rubric_id == "question_week":
+                try:
+                    reader_question = select_pending_question(READER_INBOX_DB, db_path)
+                except Exception as e:
+                    print(f"[READER_QUESTION][WARN] inbox_unreadable err={e.__class__.__name__}", flush=True)
+                    reader_question = None
+                if reader_question is not None:
+                    reader_topics = reader_question_topics(
+                        reader_question, RUBRIC_TOPIC_ROTATION.get(rubric_id, ())
+                    )
+                    print(
+                        f"[READER_QUESTION] pending hash={reader_question.question_hash[:12]} "
+                        f"topics={','.join(sorted(reader_topics)) or '(none)'}",
+                        flush=True,
+                    )
+            rank_topic_id = sorted(reader_topics)[0] if reader_topics else topic_plan.preferred_topic_id
+
             selected_sources = list(rubric.get("sources", []) or [])
             if INCLUDE_SOURCES:
                 include_set = set(INCLUDE_SOURCES)
@@ -2752,8 +2783,8 @@ async def amain() -> None:
             )
             all_items = rank_candidates_for_topic(
                 all_items,
-                topic_plan.preferred_topic_id,
-                topic_source_ids.get(topic_plan.preferred_topic_id, set()),
+                rank_topic_id,
+                topic_source_ids.get(rank_topic_id, set()),
             )
 
             print(
@@ -2904,6 +2935,17 @@ async def amain() -> None:
                     topic_detection_text=topic_detection_text,
                 )
                 effective_topic_title = TOPICS[effective_topic_id] if effective_topic_id else ""
+                # A reader question is used only when this evidence covers its
+                # topic; otherwise the candidate keeps the automatic prompt and
+                # the question stays pending.
+                reader_active = reader_question is not None and reader_question_applies(
+                    reader_topics, detected_topic_ids or ()
+                )
+                if reader_question is not None:
+                    print(
+                        f"[READER_QUESTION] candidate source={candidate_source_id} applies={reader_active}",
+                        flush=True,
+                    )
                 if topic_routing_reason:
                     kind = note(topic_routing_reason, canon, stage="pre_llm")
                     print(
@@ -3134,6 +3176,7 @@ async def amain() -> None:
 
                 evidence_prevalidated = pro_evidence_prevalidated or myth_evidence_prevalidated
 
+                reader_token = READER_QUESTION.set(reader_question.text if reader_active else "")
                 try:
                     plain_raw, ok, llm_note = await asyncio.wait_for(
                         generate_post_plain_from_evidence_async(
@@ -3182,6 +3225,8 @@ async def amain() -> None:
                         print(f"[STOP] max_skips_per_rubric reached for {rubric_id}", flush=True)
                         break
                     continue
+                finally:
+                    READER_QUESTION.reset(reader_token)
 
                 if not ok or not plain_raw:
                     skip_reason, skip_stage = _resolve_llm_skip(llm_note)
@@ -3226,6 +3271,8 @@ async def amain() -> None:
 
                 if rubric_id == "question_week":
                     final_ok, final_reason = _validate_question_week_output(plain)
+                    if final_ok and reader_active and not output_preserves_question(plain, reader_question):
+                        final_ok, final_reason = False, "reader_question_not_preserved"
                     if not final_ok:
                         kind = note("final_invalid_output", f"{canon} ({final_reason})")
                         print(
@@ -3664,6 +3711,27 @@ async def amain() -> None:
                         rubric_id=rubric_id,
                         rubric_title=rubric_title,
                         source_domain=sd,
+                    )
+                    if reader_active:
+                        # Closed only after a delivered, receipted and recorded post.
+                        # Like record_publication, a failure here is not swallowed.
+                        record_answered_question(
+                            db_path,
+                            reader_question,
+                            answered_at=recorded_at.isoformat(),
+                            post_message_id=post_message_id,
+                            canonical_url=canon,
+                            rubric_id=rubric_id,
+                        )
+                        print(
+                            f"[READER_QUESTION] answered hash={reader_question.question_hash[:12]} "
+                            f"post_message_id={post_message_id}",
+                            flush=True,
+                        )
+                if DRY_RUN and reader_active:
+                    print(
+                        f"[READER_QUESTION][DRY_RUN] would_answer hash={reader_question.question_hash[:12]}",
+                        flush=True,
                     )
 
                 seen_urls_this_run.add(canon)

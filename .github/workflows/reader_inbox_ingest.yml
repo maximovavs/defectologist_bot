@@ -1,0 +1,62 @@
+name: Reader question inbox ingest
+
+# Polls Telegram getUpdates (channel_post only) and appends forwarded or
+# "#в_бэклог"-marked questions from the editorial channel to a private queue.
+# That channel also receives the bot's own alerts and test publications; those
+# are neither forwarded nor marked and are therefore never queued.
+# Telegram keeps unconfirmed updates for at most 24 hours, so this runs every
+# three hours; each run confirms only updates that a previous run already saved.
+# Inactive until the repository variable READER_INBOX_INGEST_ENABLED is "1".
+
+on:
+  schedule:
+    - cron: "23 */3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reader-inbox-ingest
+  cancel-in-progress: false
+
+jobs:
+  ingest:
+    if: ${{ vars.READER_INBOX_INGEST_ENABLED == '1' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      READER_INBOX_DB: ".reader_inbox/inbox.sqlite3"
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Restore reader question queue
+        uses: actions/cache/restore@v5
+        with:
+          path: .reader_inbox
+          key: reader-inbox-v1-${{ github.ref_name }}-${{ github.run_id }}
+          restore-keys: |
+            reader-inbox-v1-${{ github.ref_name }}-
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Install ingest dependencies
+        run: python -m pip install "requests>=2.31.0,<3"
+
+      - name: Ingest channel posts
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          # The editorial channel is the existing test/alert channel (TELEGRAM_DRAFTS_CHAT_ID);
+          # an optional numeric override can be set as the READER_INBOX_CHAT_ID variable.
+          READER_INBOX_CHAT_ID: ${{ vars.READER_INBOX_CHAT_ID || secrets.TELEGRAM_DRAFTS_CHAT_ID }}
+        run: python -m src.services.reader_question_inbox ingest
+
+      - name: Save reader question queue
+        if: ${{ success() }}
+        uses: actions/cache/save@v5
+        with:
+          path: .reader_inbox
+          key: reader-inbox-v1-${{ github.ref_name }}-${{ github.run_id }}

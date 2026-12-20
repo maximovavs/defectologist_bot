@@ -168,6 +168,7 @@ audiences:
         byweekday: ["SU"]
         sources:
           - "cdc_developmental_milestones"
+          - "cdc_infant_toddler_milestones"
           - "asha_developmental_milestones"
           - "healthychildren_language_development"
           - "mayoclinic_language_milestones"

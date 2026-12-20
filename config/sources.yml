@@ -316,6 +316,19 @@ sources:
       - "https://www.cdc.gov/act-early/milestones/4-years.html"
       - "https://www.cdc.gov/act-early/milestones/5-years.html"
 
+  # Sunday age_norms reserve: same CDC milestone format as above, younger ages.
+  # Listed only in age_norms so other rubrics' 28-day URL cooldown cannot drain it.
+  - id: cdc_infant_toddler_milestones
+    name: "CDC — Developmental milestones, 2–15 months"
+    type: static
+    urls:
+      - "https://www.cdc.gov/act-early/milestones/2-months.html"
+      - "https://www.cdc.gov/act-early/milestones/4-months.html"
+      - "https://www.cdc.gov/act-early/milestones/6-months.html"
+      - "https://www.cdc.gov/act-early/milestones/9-months.html"
+      - "https://www.cdc.gov/act-early/milestones/1-year.html"
+      - "https://www.cdc.gov/act-early/milestones/15-months.html"
+
   - id: healthychildren_bilingual_myths
     name: "HealthyChildren — Bilingual myths & facts"
     type: static

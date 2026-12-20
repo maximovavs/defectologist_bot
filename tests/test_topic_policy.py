@@ -382,6 +382,57 @@ class TopicPolicyTest(unittest.TestCase):
             )
         )
 
+    @staticmethod
+    def _rubric_source_ids():
+        rubrics_cfg = yaml.safe_load((ROOT / "config" / "rubrics.yml").read_text(encoding="utf-8"))
+        by_rubric = {}
+        for audience in rubrics_cfg["audiences"].values():
+            for item in audience.get("rubrics", []) or []:
+                by_rubric.setdefault(item["id"], set()).update(item.get("sources", []) or [])
+        return by_rubric
+
+    def test_age_norms_has_exclusive_tier1_reserve_beyond_cooldown(self):
+        # 2026-12-20 (W51) posted nothing: every age_norms post since 2026-11-01 came
+        # from CDC milestone pages, and on that Sunday each one was in the 28-day URL
+        # cooldown (own posts and play_and_speak's 4-years post) or a source-semantic
+        # duplicate. A reserve that only age_norms can consume must outlast the cooldown.
+        source_cfg = yaml.safe_load((ROOT / "config" / "sources.yml").read_text(encoding="utf-8"))
+        sources_by_id = {item.get("id"): item for item in source_cfg.get("sources", [])}
+        by_rubric = self._rubric_source_ids()
+        reserve = sources_by_id["cdc_infant_toddler_milestones"]
+        self.assertEqual(reserve["type"], "static")
+        self.assertEqual(
+            [rubric for rubric, ids in by_rubric.items() if "cdc_infant_toddler_milestones" in ids],
+            ["age_norms"],
+        )
+        other_urls = {
+            url
+            for source_id, item in sources_by_id.items()
+            if source_id != "cdc_infant_toddler_milestones"
+            for url in (item.get("urls") or [])
+        }
+        scientific_domains = source_cfg["quality"]["scientific_domains"]
+        for url in reserve["urls"]:
+            with self.subTest(url=url):
+                self.assertTrue(url.startswith("https://www.cdc.gov/act-early/milestones/"))
+                self.assertNotIn(url, other_urls)
+                self.assertTrue(
+                    publisher.is_scientific_domain(publisher.safe_domain(url), scientific_domains)
+                )
+        weekly_slots_in_cooldown = publisher.SOURCE_COOLDOWN_DAYS // 7
+        self.assertGreater(len(set(reserve["urls"])), weekly_slots_in_cooldown)
+
+    def test_age_norms_pool_is_scanned_in_one_production_run(self):
+        source_cfg = yaml.safe_load((ROOT / "config" / "sources.yml").read_text(encoding="utf-8"))
+        sources_by_id = {item.get("id"): item for item in source_cfg.get("sources", [])}
+        post = yaml.safe_load((ROOT / ".github" / "workflows" / "post.yml").read_text(encoding="utf-8"))
+        job = next(iter(post["jobs"].values()))
+        max_scan = int(job["env"]["MAX_CANDIDATES_PER_RUBRIC"])
+        age_ids = self._rubric_source_ids()["age_norms"]
+        self.assertTrue(all(sources_by_id[i]["type"] == "static" for i in age_ids))
+        pool = [url for i in age_ids for url in sources_by_id[i]["urls"]]
+        self.assertLessEqual(len(pool), max_scan)
+
     def test_bilingual_corner_w34_prefers_hearing_and_speech(self):
         self.assertEqual(
             select_topic_plan("bilingual_corner", "2026-W34").preferred_topic_id,

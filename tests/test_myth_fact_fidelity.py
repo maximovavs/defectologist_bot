@@ -1041,5 +1041,105 @@ class MythFactRuntimeSurfaceContractTest(unittest.TestCase):
         )
 
 
+# Verbatim excerpts of the production evidence that run 51340353941 rejected
+# (nationwide_aac_myths, healthychildren_bilingual_myths).
+NATIONWIDE_AAC_EVIDENCE = (
+    "Augmentative-Alternative Communication (AAC) refers to all the ways that we interact "
+    "outside of spoken language. This can include simple actions like gestures, facial "
+    "expressions and body language.\n"
+    "Myth: \u201cUsing AAC will keep my child from talking.\u201d\n"
+    "Fact : Using AAC does not discourage spoken language. In fact, research shows that "
+    "using AAC can encourage speech production."
+)
+
+HEALTHYCHILDREN_MULTILINGUAL_EVIDENCE = (
+    "Scientists are learning more about the benefits of knowing more than one language, or "
+    "multilingualism.\nMultilingual kids: myths & facts\n"
+    "Does using more than one language with infants and toddlers cause delays in their "
+    "communication development?\nNo. Children are learning to communicate long before using "
+    "their first word.\n"
+    "Will using more than one language with my child cause a speech or language disorder?\n"
+    "No. Speech or language problems are not caused by learning multiple languages.\n"
+    "Will learning more than one language confuse my child?\nNo."
+)
+
+
+class MythFactProductionWordingTest(unittest.TestCase):
+    def _check(self, claim, evidence, topic):
+        return llm._validate_myth_fact_output(f"🔴 Миф: {claim}\n✅ Факт: …", evidence, topic)
+
+    def test_nationwide_aac_refutation_wording_grounds_the_aac_claim(self):
+        self.assertTrue(llm._myth_fact_has_aac_talking_refutation(NATIONWIDE_AAC_EVIDENCE))
+        for claim in (
+            "Использование AAC мешает ребенку говорить.",
+            "Использование AAC помешает моему ребенку говорить.",
+            "Использование AAC помешает ребенку заговорить.",
+            "AAC не даст ребенку заговорить.",
+        ):
+            with self.subTest(claim=claim):
+                self.assertEqual(self._check(claim, NATIONWIDE_AAC_EVIDENCE, "early_communication"), (True, "ok"))
+
+    def test_discourage_needs_a_speech_object_and_no_contradiction(self):
+        # Topic family and refutation anchor are present, so only the AAC
+        # refutation decides the outcome.
+        prefix = "A common myth surrounds AAC. Early communication includes gestures. "
+        for evidence in (
+            prefix + "Using AAC does not discourage parents. Spoken language develops.",
+            prefix + "Using AAC does not discourage spoken language. That is not a myth.",
+            prefix + "AAC devices can be expensive. Spoken language is not discouraged by therapists.",
+        ):
+            with self.subTest(evidence=evidence):
+                self.assertFalse(llm._myth_fact_has_aac_talking_refutation(evidence))
+                self.assertEqual(
+                    self._check("Использование AAC мешает ребенку говорить.", evidence, "early_communication"),
+                    (False, "myth_claim_not_grounded"),
+                )
+
+    def test_aac_claim_outside_the_refuted_myth_still_fails(self):
+        for claim in (
+            "Если ребенок пользуется AAC, он не начнет говорить.",
+            "Мой ребенок слишком мал, чтобы понимать AAC.",
+        ):
+            with self.subTest(claim=claim):
+                self.assertEqual(
+                    self._check(claim, NATIONWIDE_AAC_EVIDENCE, "early_communication"),
+                    (False, "myth_topic_mismatch"),
+                )
+
+    def test_case_forms_of_the_multilingual_source_myths_stay_on_topic(self):
+        for claim in (
+            "Использование нескольких языков с малышом вызывает задержку речи.",
+            "Если с ребенком говорить на нескольких языках, он запутается.",
+            "Многоязычие вызывает задержку речи у малышей.",
+            "Изучение второго языка вызывает задержку речи.",
+            "Больше одного языка запутает ребенка.",
+            "Обращение к ребенку на двум языкам вызывает речевое расстройство.",
+        ):
+            with self.subTest(claim=claim):
+                self.assertEqual(
+                    self._check(claim, HEALTHYCHILDREN_MULTILINGUAL_EVIDENCE, "bilingualism"), (True, "ok"),
+                )
+
+    def test_new_bilingual_forms_are_sensitive_outside_bilingual_evidence(self):
+        evidence = (
+            "A common misconception is that a child who repeats familiar words must have normal hearing. "
+            "Repeating familiar words does not mean hearing is normal."
+        )
+        self.assertEqual(
+            self._check("Многоязычие означает, что слух ребенка в норме.", evidence, "hearing_and_speech"),
+            (False, "myth_unsupported_sensitive_claim"),
+        )
+
+    def test_dyslexia_vision_claim_remains_off_topic_for_preliteracy(self):
+        evidence = (
+            "A common misbelief about dyslexia is that it's a vision problem, but that's not the case. "
+            "Dyslexia mostly affects reading. There is no evidence that vision therapies treat dyslexia."
+        )
+        self.assertEqual(
+            self._check("Дислексия — это проблема со зрением.", evidence, "preliteracy"),
+            (False, "myth_topic_mismatch"),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

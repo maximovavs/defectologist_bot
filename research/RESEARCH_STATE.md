@@ -86,9 +86,31 @@ This is an execution/calibration surface only. Its existence is not a production
 - Do not promote S3 research findings into production guards without a separate validated production stage.
 - Do not infer the latest provider feasibility, quota, or final calibration verdict from this summary. Those are time-sensitive and must be re-read from the relevant workflow run/artifact or later committed evidence.
 
-## Other research
+## Other committed offline surfaces (navigation, not new verdicts)
 
-This index currently records only research conclusions that were verified from committed repository evidence while creating it.
+- **R3-A R2/R3:** [final-post contract](r3a_r2_final_post_contract.py) and
+  [approved-card contract](r3a_r3_approved_card_contract.py) are isolated
+  admission experiments, not publisher/source approval. See
+  [R2 checks](../.github/workflows/r3a_r2_research_pr_checks.yml) and
+  [R3 checks](../.github/workflows/r3a_r3_research_pr_checks.yml).
+  Test keys and fixture signatures do not establish clinical authority.
+- **SAFE03:** historical [R6-P](../docs/SAFE03_R6P_PRODUCTION_SEAMS.md) through
+  [R6-T](../docs/SAFE03_R6T_OFFLINE_PUBLISHER_SEAM.md) seam contracts describe
+  offline acceptance and stage-specific limitations, not live status. Read
+  [R6-U](../docs/SAFE03_R6U_UNIFIED_DELIVERY_CONTRACT.md) and
+  [R6-V](../docs/SAFE03_R6V_HANDOFF_CONTRACT.md) for the later handoff boundary.
+  At the 2026-12-23 baseline, R6-T/U flags in
+  [publisher](../src/publisher/run_publisher.py) and R6-U/V flags in
+  [publication store](../src/services/publication_store.py) are hard False.
+  [Offline checks](../.github/workflows/safe03_offline_pr_checks.yml) exist;
+  fixture receipts do not prove Telegram delivery, real reviewer/source
+  approval or distributed exactly-once behavior.
+- **Historical source-admission audit:** [2026-10-27 inventory](../evidence/source_admission_20261027_historical_UNVERIFIED.json)
+  explicitly marks frozen HTML and source-level clinical approval NOT_VERIFIED.
+  Do not use this as a current source verdict, approval or reason to rerun an
+  old experiment. Reopen only for a new question or new verifiable evidence.
+
+## Adding research conclusions
 
 If another completed study matters to future work, add a compact entry only after its evidence location and verdict are verified. Prefer:
 

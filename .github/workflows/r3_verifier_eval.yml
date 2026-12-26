@@ -1,0 +1,36 @@
+name: R3 verifier evaluation (temporary)
+
+# Temporary research run. Calls only Groq/Gemini with fixed public texts.
+# No Telegram secrets, no repository writes, no production state.
+on:
+  push:
+    branches: ["eval/r3-verifier-20261226"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: r3-verifier-eval
+
+jobs:
+  evaluate:
+    if: github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Evaluate
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: >-
+          python research/r3_verifier_eval/run_eval.py --repeats 1 --pause 16
+          --models openai/gpt-oss-120b,openai/gpt-oss-20b,gemini-3.7-flash
+      - name: Details
+        if: always()
+        run: cat research/r3_verifier_eval/eval_details.jsonl

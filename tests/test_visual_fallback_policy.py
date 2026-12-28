@@ -3918,6 +3918,38 @@ class PollinationsTerminalBalanceTest(unittest.TestCase):
                     qa.assert_not_called()
                     self._assert_terminal(result, 0 if prompt else 1, reason_fragment=message.split("$")[0].rstrip())
 
+    def test_request_needs_available_balance_stops_ladder(self):
+        # Natural run 52110291171 emitted this exact message prefix.
+        message = "This request needs $0.0020 available. One balance must cover it: you have"
+        for prompt in ("adult and child looking at a picture book", ""):
+            with self.subTest(human=bool(prompt)):
+                qa = Mock()
+                with patch.object(visual_pipeline.requests, "get", return_value=self._error(402, message)) as get:
+                    result = self._build(qa, prompt=prompt)
+                self.assertEqual(get.call_count, 1)
+                qa.assert_not_called()
+                self._assert_terminal(result, 0 if prompt else 1, reason_fragment="One balance must cover it")
+
+    def test_request_needs_balance_signature_does_not_match_other_errors(self):
+        message = "This request needs $0.0020 available. One balance must cover it: you have"
+        for status, body, should_sleep in (
+            (402, "Queue full; " + message, True),
+            (429, message, True),
+            (403, message, False),
+            (402, "This request needs $0.0020 available.", False),
+            (402, "One balance must cover it", False),
+        ):
+            with self.subTest(status=status, body=body):
+                qa = Mock(return_value=_object_pass())
+                with patch.object(visual_pipeline, "POLLINATIONS_MAX_RETRIES", 3), \
+                        patch.object(visual_pipeline.time, "sleep") as sleep, \
+                        patch.object(visual_pipeline.requests, "get", side_effect=[self._error(status, body), self._image()]) as get:
+                    _, meta = self._build(qa, prompt="")
+                self.assertEqual(get.call_count, 2)
+                self.assertEqual(sleep.call_count, int(should_sleep))
+                qa.assert_called_once()
+                self.assertEqual(meta["mode"], "ai_object_fallback")
+
     def test_balance_variants_keep_other_error_paths(self):
         for message in (
             "Balance too low. One balance must cover $0.0020",

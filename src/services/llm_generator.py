@@ -339,8 +339,10 @@ MYTH_FACT_AAC_TALKING_CLAIM_PATTERN = (
     r"^(?:(?:using|use of|использовани\w*|применени\w*)\s+)?"
     r"(?:aac|адк|аак)\s+(?:will\s+)?"
     r"(?:keep\s+(?:my\s+)?child\s+from\s+talking|"
-    r"меша\w*\s+(?:ребенку\s+)?(?:начать\s+)?говор\w*|"
-    r"не\s+да\w*\s+(?:ребенку\s+)?говор\w*)\s*[.!?]?$"
+    # Russian future/perfective forms of the same claim ("will keep my child
+    # from talking" -> "помешает моему ребенку заговорить").
+    r"(?:по)?меша\w*\s+(?:(?:моему|вашему)\s+)?(?:ребенку\s+)?(?:начать\s+)?(?:за)?говор\w*|"
+    r"не\s+да\w*\s+(?:(?:моему|вашему)\s+)?(?:ребенку\s+)?(?:за)?говор\w*)\s*[.!?]?$"
 )
 # Claim-specific evidence: a direct refutation of AAC blocking oral speech.
 # An unrelated "myth" marker or co-occurrence of AAC and speech is insufficient.
@@ -351,6 +353,10 @@ MYTH_FACT_AAC_TALKING_REFUTATION_PATTERNS = (
     r"(?:prevent|stop|delay|hinder|inhibit|block)\s+"
     r"(?:speech(?:\s+development)?|(?:a\s+|the\s+|my\s+|your\s+)?"
     r"child(?:ren)?\s+from\s+(?:talking|speaking)|talking|speaking)\b",
+    # Nationwide Children's wording: "Using AAC does not discourage spoken language."
+    r"\b(?:using\s+|use\s+of\s+)?(?:aac|augmentative and alternative communication)\s+"
+    r"(?:does\s+not|doesn't|will\s+not|won't)\s+discourage\s+"
+    r"(?:spoken\s+language|speech(?:\s+development)?|talking|speaking)\b",
     r"\b(?:using\s+|use\s+of\s+)?(?:aac|augmentative and alternative communication)\s+"
     r"(?:does\s+not|doesn't|will\s+not|won't|cannot|can't)\s+"
     r"keep\s+(?:a\s+|the\s+|my\s+|your\s+)?child(?:ren)?\s+from\s+(?:talking|speaking)\b",
@@ -395,7 +401,10 @@ def _myth_fact_has_aac_talking_refutation(evidence_text: str) -> bool:
 MYTH_FACT_FAMILY_PATTERNS = {
     "bilingualism": (
         r"\bбилингв\w*\b", r"\bдвуязыч\w*\b", r"\bдва язык\w*\b", r"\bдвух язык\w*\b",
-        r"\bнесколько\s+язык\w*\b",
+        # Case forms of the source wording ("more than one / multiple / second
+        # language", "multilingualism").
+        r"\bнескольк\w*\s+язык\w*\b", r"\bмногоязыч\w*\b", r"\bдвум\w*\s+язык\w*\b",
+        r"\bбол\w*\s+(?:чем\s+)?одн\w*\s+язык\w*\b", r"\bвтор\w*\s+язык\w*\b",
         r"\bbilingual\w*\b", r"\bmultilingual\w*\b", r"\bmultiple languages?\b",
         r"\bdual language\w*\b", r"\bhome language\w*\b",
     ),

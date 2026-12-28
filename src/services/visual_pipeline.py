@@ -341,7 +341,8 @@ class _PollinationsBuildCircuit:
                 and not exc.retryable
                 and re.search(
                     r"\b(?:insufficient balance|balance too low\. one balance must cover|"
-                    r"this model needs a paid balance above the estimate)\b",
+                    r"this model needs a paid balance above the estimate|"
+                    r"this request needs \$[0-9]+(?:\.[0-9]+)? available\. one balance must cover it)\b",
                     body,
                 )
                 and "queue full" not in body

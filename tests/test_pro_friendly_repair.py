@@ -100,6 +100,26 @@ class ProFriendlyRepairTest(unittest.IsolatedAsyncioTestCase):
         for rule in GENERAL_NO_DATA_RULES:
             self.assertNotIn(rule, prompts[0])
 
+    def test_observation_prompt_examples_match_native_validator(self):
+        prompt = llm.build_generation_prompt(
+            day_key="SA", rubric_title="Суббота — Методическая копилка",
+            rubric_format="pro_friendly", audience="pros", title_suffix="",
+            source_domain="example.org", source_url="https://example.org/source",
+            evidence_text=EVIDENCE, disclaimer="", hashtags=[], max_chars=1200,
+        )
+        self.assertNotIn("исправляет ошибку после подсказки", prompt)
+        self.assertNotIn("исправляет ли ответ после подсказки", prompt)
+        self.assertIn("не добавляй неподтверждённую реакцию", prompt)
+        self.assertTrue(llm._validate_pro_output(VALID_CARD, EVIDENCE)[0])
+        unsupported = VALID_CARD.replace(
+            "ребёнок повторяет целевое слово ясно",
+            "ребёнок исправляет ошибку после подсказки",
+        )
+        self.assertEqual(
+            llm._validate_pro_output(unsupported, EVIDENCE),
+            (False, "pro_missing_observation_criterion"),
+        )
+
     def test_unvalidated_method_prompt_keeps_no_data_guard(self):
         prompt = llm.build_generation_prompt(
             day_key="SA",
